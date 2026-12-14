@@ -1,0 +1,166 @@
+import AppKit
+import Observation
+import UniformTypeIdentifiers
+
+@Observable @MainActor
+final class RestoreStore {
+    struct Entry: Identifiable, Sendable {
+        let source: URL
+        let root: URL?
+        let titles: [String]
+        var detail: String {
+            titles.map { title in
+                let parts = title.split(separator: " ", maxSplits: 1)
+                guard parts.count == 2 else { return title }
+                return tr(String(parts[0])) + " " + parts[1]
+            }.joined(separator: "   ·   ")
+        }
+        let icon: Data?
+        var id: URL { source }
+
+        static func scan(_ urls: [URL]) throws -> ([Entry], [String]) {
+            let result = ImageDiscovery.scan(urls, extensions: ["wua"])
+            var notes = result.issues.map { "\($0.url.lastPathComponent) – \($0.message)" }
+            var entries = [Entry]()
+            for file in result.files {
+                try Task.checkCancellation()
+                let root = result.roots.filter { file.pathComponents.starts(with: $0.pathComponents) }
+                    .min { $0.pathComponents.count < $1.pathComponents.count }
+                do {
+                    let preview = try WUAExtractor.preview(file)
+                    entries.append(Entry(source: file, root: root,
+                        titles: preview.titles, icon: preview.icon))
+                } catch is CancellationError { throw CancellationError() }
+                catch { notes.append("\(file.lastPathComponent) – \(error.localizedDescription)") }
+            }
+            try Task.checkCancellation()
+            return (entries, notes)
+        }
+
+        func extract(in destination: URL?, progress: (WUAExtractor.Status) -> Void) throws -> URL {
+            let folder = source.deletingLastPathComponent()
+            var directory = destination ?? folder
+            if let root, let destination {
+                try OutputTree(root: root, destination: destination).ensureDirectory(for: folder)
+                for part in OutputTree.components(for: folder, root: root, destination: destination) {
+                    directory.appendPathComponent(part, isDirectory: true)
+                }
+            }
+            return try WUAExtractor(source: source, directory: directory).run(progress: progress)
+        }
+    }
+
+    private(set) var entries = [Entry]()
+    private(set) var outputs = [URL: URL]()
+    private(set) var failures = [URL: String]()
+    private(set) var current: URL?
+    private(set) var status: WUAExtractor.Status?
+    private(set) var scanning = false
+    private(set) var stopping = false
+    var directory: URL?
+    var error: String?
+    @ObservationIgnored var afterStop: (() -> Void)?
+    @ObservationIgnored private var scanTask: Task<([Entry], [String]), Error>?
+    @ObservationIgnored private var worker: Task<URL, Error>?
+    @ObservationIgnored private var operation = UUID()
+
+    var busy: Bool { scanning || current != nil }
+    var pending: [Entry] { entries.filter { outputs[$0.source] == nil } }
+
+    func chooseSources() {
+        guard !busy else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        if let type = UTType(filenameExtension: "wua") { panel.allowedContentTypes = [type] }
+        panel.prompt = tr("Einlesen")
+        if panel.runModal() == .OK { scan(panel.urls) }
+    }
+
+    func chooseDestination() {
+        guard !busy else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = tr("Auswählen")
+        panel.directoryURL = directory ?? entries.first?.source.deletingLastPathComponent()
+        if panel.runModal() == .OK { directory = panel.url }
+    }
+
+    func reset() {
+        guard !busy else { return }
+        entries = []
+        outputs = [:]
+        failures = [:]
+    }
+
+    func remove(_ id: URL) {
+        guard !busy else { return }
+        entries.removeAll { $0.id == id }
+        outputs[id] = nil
+        failures[id] = nil
+    }
+
+    func scan(_ urls: [URL]) {
+        guard !busy, !urls.isEmpty else { return }
+        scanning = true
+        let task = Task.detached(priority: .userInitiated) { try Entry.scan(urls) }
+        scanTask = task
+        Task {
+            defer { scanning = false; scanTask = nil; finish() }
+            do {
+                let (list, notes) = try await task.value
+                guard !stopping else { return }
+                var seen = Set(entries.map(\.source))
+                entries += list.filter { seen.insert($0.source).inserted }
+                if !notes.isEmpty { error = notes.prefix(12).joined(separator: "\n") }
+                else if list.isEmpty { error = tr("Keine WUA-Dateien gefunden.") }
+            } catch is CancellationError {
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    func start() {
+        guard !busy, !pending.isEmpty else { return }
+        let queue = pending
+        let destination = directory
+        current = queue[0].id
+        Task {
+            defer { worker = nil; current = nil; status = nil; finish() }
+            for entry in queue {
+                if stopping { break }
+                let id = UUID()
+                operation = id
+                current = entry.id
+                failures[entry.id] = nil
+                status = nil
+                let task = Task.detached(priority: .userInitiated) { [self] in
+                    try entry.extract(in: destination) { value in
+                        Task { @MainActor in
+                            if self.current != nil && self.operation == id { self.status = value }
+                        }
+                    }
+                }
+                worker = task
+                do { outputs[entry.id] = try await task.value }
+                catch is CancellationError { break }
+                catch { failures[entry.id] = error.localizedDescription }
+            }
+        }
+    }
+
+    func cancel() {
+        guard busy else { return }
+        stopping = true
+        scanTask?.cancel()
+        worker?.cancel()
+    }
+
+    private func finish() {
+        stopping = false
+        afterStop?()
+        afterStop = nil
+    }
+}
