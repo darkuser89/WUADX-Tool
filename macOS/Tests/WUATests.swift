@@ -286,4 +286,115 @@ final class WUATests: XCTestCase {
         do { _ = try await job.value; XCTFail("Fehlender Abbruch") } catch is CancellationError {}
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["game"])
     }
+
+    func testVerifiedArchiveMovesOnlyPackedTitles() throws {
+        try title("game", .game)
+        try title("update", .update, version: 16)
+        try title("dlc", .dlc)
+        let old = try title("older", .update, version: 1)
+        let plan = try XCTUnwrap(WUACatalog.discover([root]).grouped().plans.first)
+        let target = plan.output(in: root)
+        let bin = root.appendingPathComponent("Bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: false)
+        let result = try SourceCleanupJob.run(.titles(plan.titles.map(\.folder)), action: .trash({ folder in
+            XCTAssertEqual(try WUAExtractor.preview(target).titles.count, 3)
+            try FileManager.default.moveItem(at: folder, to: bin.appendingPathComponent(folder.lastPathComponent))
+        })) {
+            let bytes = try WUAEncoder(plan: plan, destination: target).run()
+            return (bytes, target)
+        }
+        XCTAssertEqual(result.report.moved, 3)
+        XCTAssertTrue(result.report.warnings.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertEqual(try WUACatalog.discover([bin]).titles.count, 3)
+    }
+
+    func testCleanupKeepsWholeGroupWithUnarchivedFilesOrNestedOutput() throws {
+        let game = try title("game", .game)
+        let dlc = try title("dlc", .dlc)
+        let extra = dlc.appendingPathComponent("saves.dat")
+        try Data([7]).write(to: extra)
+        let target = root.appendingPathComponent("out.wua")
+        let reject: TrashAction = { _ in XCTFail("Unexpected cleanup") }
+        let result = try SourceCleanupJob.run(.titles([game, dlc]), action: .trash(reject)) {
+            try Data([9]).write(to: target)
+            return (0, target)
+        }
+        XCTAssertEqual(result.report.warnings.count, 2)
+        XCTAssertEqual(try Data(contentsOf: extra), Data([7]))
+        let nested = try SourceCleanupJob.run(.titles([game]), action: .trash(reject)) {
+            let output = game.appendingPathComponent("out.wua")
+            try Data([9]).write(to: output)
+            return (0, output)
+        }
+        XCTAssertEqual(nested.report.warnings.count, 1)
+    }
+
+    @MainActor func testRestoreMovesArchiveOnlyWhenExtracted() async throws {
+        let archive = try sampleArchive()
+        let moved = root.appendingPathComponent("moved")
+        let store = RestoreStore()
+        store.scan([archive])
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while store.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        store.cleanup.trash = { url in try FileManager.default.moveItem(at: url, to: moved) }
+        store.cleanup.mode = .trash
+        store.start()
+        while store.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(store.cleanup.moved, 1)
+        XCTAssertEqual(store.cleanup.mode, .keep)
+        let output = try XCTUnwrap(store.outputs.values.first)
+        XCTAssertEqual(try WUACatalog.discover([output]).titles.count, 3)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: moved.path))
+    }
+
+    @MainActor func testPermanentDeletionAfterPackAndRestore() async throws {
+        let game = try title("game", .game)
+        try title("update", .update, version: 16)
+        try title("dlc", .dlc)
+        let old = try title("old", .update, version: 1)
+        try Data([1]).write(to: game.appendingPathComponent(".DS_Store"))
+        let plan = try XCTUnwrap(WUACatalog.discover([root]).grouped().plans.first)
+        let archive = plan.output(in: root)
+        let folders = plan.titles.map(\.folder)
+        let result = try SourceCleanupJob.run(.titles(folders), action: .delete(Set(folders))) {
+            let bytes = try WUAEncoder(plan: plan, destination: archive).run()
+            return (bytes, archive)
+        }
+        XCTAssertEqual(result.report.warnings, [])
+        XCTAssertEqual(result.report.deleted, 3)
+        for folder in folders { XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path)) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+        let store = RestoreStore()
+        store.scan([archive])
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while store.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        store.cleanup.trash = { _ in XCTFail("Unexpected use of Trash") }
+        store.cleanup.confirmDeletion = { files in
+            XCTAssertEqual(files.map(\.lastPathComponent), [archive.lastPathComponent])
+            return true
+        }
+        store.cleanup.mode = .delete
+        store.start()
+        while store.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(store.cleanup.deleted, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+        let output = try XCTUnwrap(store.outputs.values.first)
+        XCTAssertEqual(try WUACatalog.discover([output]).titles.count, 3)
+    }
+
+    func testPermanentDeletionRejectsChangesAcrossWholeGame() throws {
+        let game = try title("game", .game), dlc = try title("dlc", .dlc)
+        let extra = dlc.appendingPathComponent("content/part/extra")
+        let output = root.appendingPathComponent("out.wua")
+        let result = try SourceCleanupJob.run(.titles([game, dlc]), action: .delete([game, dlc])) {
+            try Data([42]).write(to: extra)
+            try Data([1]).write(to: output)
+            return (0, output)
+        }
+        XCTAssertEqual(result.report.deleted, 0)
+        XCTAssertEqual(result.report.warnings.count, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: game.path))
+        XCTAssertEqual(try Data(contentsOf: extra), Data([42]))
+    }
 }

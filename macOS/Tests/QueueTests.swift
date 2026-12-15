@@ -367,4 +367,173 @@ extension QueueTests {
         XCTAssertTrue(FileManager.default.fileExists(atPath: url("Ausgabe/Später/Teil 1/Test.wux").path))
         XCTAssertEqual(try Data(contentsOf: url("Ausgabe/Archiv/Tief/Klein.wud")), try Data(contentsOf: pair.wud))
     }
+
+    @MainActor func testDirectLinkDoesNotTrashItsTarget() async throws {
+        let store = ConversionStore()
+        let input = url("source.wud"), link = url("link.wud")
+        try Data(count: 65536).write(to: input)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: input)
+        store.enqueue([link])
+        try await settle(store)
+        store.cleanup.trash = { _ in XCTFail("Link target must be preserved") }
+        store.cleanup.mode = .trash
+        store.start()
+        try await settle(store)
+        XCTAssertEqual(store.outputs.count, 1)
+        XCTAssertEqual(store.cleanup.warnings.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: input.path))
+    }
+
+    @MainActor func testCleanupRequiresVerificationAndResetsBetweenRuns() async throws {
+        let store = ConversionStore()
+        let input = url("a.wud")
+        try Data(count: 65536).write(to: input)
+        store.enqueue([input])
+        try await settle(store)
+        XCTAssertEqual(store.cleanup.mode, .keep)
+        store.cleanup.trash = { _ in XCTFail("Unverified cleanup") }
+        store.cleanup.mode = .trash
+        store.verify = false
+        XCTAssertEqual(store.cleanup.mode, .keep)
+        store.cleanup.mode = .trash
+        store.start()
+        try await settle(store)
+        XCTAssertEqual(store.cleanup.mode, .keep)
+        XCTAssertEqual(store.outputs.count, 1)
+        XCTAssertEqual(store.cleanup.moved, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: input.path))
+    }
+
+    @MainActor func testCleanupOnlyAfterSuccessForInitialQueue() async throws {
+        let store = ConversionStore()
+        let first = url("a.wud"), second = url("b.wud"), late = url("c.wud")
+        let moved = url("moved"), output = url("a.wux")
+        for file in [first, second, late] { try Data(count: 65536).write(to: file) }
+        store.enqueue([first, second])
+        try await settle(store)
+        try Data([1]).write(to: url("b.wux"))
+        store.cleanup.trash = { source in
+            XCTAssertEqual(source.lastPathComponent, first.lastPathComponent)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+            try FileManager.default.moveItem(at: source, to: moved)
+        }
+        store.cleanup.mode = .trash
+        store.start()
+        store.enqueue([late])
+        try await settle(store)
+        XCTAssertEqual(store.cleanup.mode, .keep)
+        XCTAssertEqual(store.cleanup.moved, 1)
+        XCTAssertEqual(store.failedCount, 1)
+        XCTAssertEqual(store.outputs.count, 2)
+        for file in [moved, second, late] { XCTAssertTrue(FileManager.default.fileExists(atPath: file.path)) }
+    }
+
+    @MainActor func testTrashFailureRetainsSourceAndCompletedOutput() async throws {
+        let store = ConversionStore()
+        let original = url("game.wud")
+        try Data(count: 65536).write(to: original)
+        store.enqueue([original])
+        try await settle(store)
+        store.cleanup.mode = .trash
+        store.cleanup.trash = { _ in throw CocoaError(.fileWriteNoPermission) }
+        store.start()
+        try await settle(store)
+        XCTAssertEqual(store.outputs.count, 1)
+        XCTAssertEqual(store.failedCount, 0)
+        XCTAssertEqual(store.cleanup.warnings.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: original.path))
+    }
+
+    func testCleanupRejectsReplacementAndMissingOutput() throws {
+        let original = url("game.wud"), output = url("game.wux")
+        try Data(count: 64).write(to: original)
+        let reject: TrashAction = { _ in XCTFail("Unexpected cleanup") }
+        let missing = try SourceCleanupJob.run(.file(original), action: .trash(reject)) { (0, output) }
+        XCTAssertEqual(missing.report.warnings.count, 1)
+        let replaced = try SourceCleanupJob.run(.file(original), action: .trash(reject)) {
+            try Data(count: 64).write(to: original, options: .atomic)
+            try Data(count: 32).write(to: output)
+            return (0, output)
+        }
+        XCTAssertEqual(replaced.report.warnings.count, 1)
+    }
+
+    func testCancelledCleanupKeepsOriginal() async throws {
+        let source = url("source.wud"), target = url("target.wux")
+        try Data(count: 64).write(to: source)
+        let job = Task.detached {
+            try SourceCleanupJob.run(.file(source), action: .trash({ _ in XCTFail("Cancelled cleanup") })) {
+                try Data(count: 32).write(to: target)
+                withUnsafeCurrentTask { $0?.cancel() }
+                return (0, target)
+            }
+        }
+        let result = try await job.value
+        XCTAssertEqual(result.report.moved, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+    }
+
+    @MainActor func testPermanentDeletionOnlyForConfirmedSuccessfulConversions() async throws {
+        let store = ConversionStore()
+        let input = url("a.wud"), failed = url("b.wud"), late = url("late.wud")
+        for file in [input, failed, late] { try Data(count: 65536).write(to: file) }
+        store.enqueue([input, failed])
+        try await settle(store)
+        try Data([1]).write(to: url("b.wux"))
+        var prompts = 0
+        store.cleanup.mode = .delete
+        store.cleanup.trash = { _ in XCTFail("Unexpected use of Trash") }
+        store.cleanup.confirmDeletion = { files in
+            prompts += 1
+            XCTAssertEqual(Set(files.map(\.lastPathComponent)), ["a.wud", "b.wud"])
+            return true
+        }
+        store.start()
+        store.enqueue([late])
+        try await settle(store)
+        XCTAssertEqual(prompts, 1)
+        XCTAssertEqual(store.cleanup.mode, .keep)
+        XCTAssertEqual(store.cleanup.deleted, 1)
+        XCTAssertEqual(store.cleanup.moved, 0)
+        XCTAssertEqual(store.failedCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: input.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url("a.wux").path))
+        for file in [failed, late] { XCTAssertTrue(FileManager.default.fileExists(atPath: file.path)) }
+    }
+
+    @MainActor func testCancelPermanentDeletionAndDisableVerification() async throws {
+        let input = url("a.wud")
+        try Data(count: 65536).write(to: input)
+        let store = ConversionStore()
+        store.enqueue([input])
+        try await settle(store)
+        store.cleanup.mode = .delete
+        store.cleanup.confirmDeletion = { _ in false }
+        store.start()
+        XCTAssertFalse(store.busy)
+        XCTAssertEqual(store.waitingCount, 1)
+        XCTAssertEqual(store.cleanup.mode, .keep)
+        store.verify = false
+        store.cleanup.mode = .delete
+        store.cleanup.confirmDeletion = { _ in XCTFail("Unverified cleanup"); return true }
+        store.start()
+        try await settle(store)
+        XCTAssertEqual(store.outputs.count, 1)
+        XCTAssertEqual(store.cleanup.deleted, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: input.path))
+    }
+
+    func testDeletionRequiresConfirmedUnchangedSource() throws {
+        let input = url("original.wux"), target = url("output.wud")
+        try Data([1]).write(to: input)
+        try Data([2]).write(to: target)
+        let denied = try SourceCleanupJob.run(.file(input), action: .delete([])) { (0, target) }
+        XCTAssertEqual(denied.report.warnings.count, 1)
+        let changed = try SourceCleanupJob.run(.file(input), action: .delete([input])) {
+            try Data([3]).write(to: input, options: .atomic)
+            return (0, target)
+        }
+        XCTAssertEqual(changed.report.warnings.count, 1)
+        XCTAssertEqual(try Data(contentsOf: input), Data([3]))
+    }
 }

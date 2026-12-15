@@ -63,6 +63,7 @@ struct ArchiveView: View {
                     }.disabled(store.busy)
                 }
             }
+            CleanupControl(cleanup: store.cleanup, mode: .pack, canStart: !store.busy && !store.pending.isEmpty)
             if store.busy {
                 HStack {
                     VStack(spacing: 5) {

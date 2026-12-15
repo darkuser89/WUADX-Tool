@@ -41,6 +41,10 @@ struct ContentView: View {
                     queue
                     if !store.entries.isEmpty { destination }
                 }
+                if !store.entries.isEmpty {
+                    CleanupControl(cleanup: store.cleanup, mode: .disc,
+                                   canStart: !store.busy && store.waitingCount > 0, verified: store.verify)
+                }
                 if store.scanning {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)

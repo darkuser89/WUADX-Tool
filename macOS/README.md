@@ -6,6 +6,22 @@ Die macOS-App bündelt entpackte Wii-U-Spiele mit passenden Updates und DLCs als
 
 Das Menü mit der Weltkugel wechselt zwischen Deutsch, Română und English. Die App speichert die Auswahl. **Automatisch** folgt der ersten unterstützten macOS-Sprache und verwendet sonst Englisch. Systemdialoge folgen den Systemeinstellungen. Die Ordnerkennzeichnungen `[Game]`, `[Update]` und `[DLC]` bleiben unverändert. Das separate Terminalwerkzeug verwendet weiterhin Deutsch.
 
+## Originale nach der Prüfung
+
+Ab Version 1.11 gibt es über der Starttaste drei Möglichkeiten. Die Auswahl gilt für einen Durchlauf.
+
+- **Behalten** ist die Voreinstellung. Alle Originale bleiben erhalten.
+- **In den Papierkorb** verschiebt die Originale in den macOS-Papierkorb. Ist dieser nicht verfügbar, bleibt die Quelle erhalten.
+- **Endgültig löschen** entfernt die Originale direkt **ohne Papierkorb**. Vor dem Start zeigt die App die Pfade in einer Liste. Bestätige sie einmal für den Durchlauf oder brich den Start ab. Das Löschen lässt sich nicht rückgängig machen.
+
+Die App entfernt eine Quelle erst, wenn die zugehörige Ausgabe erfolgreich geprüft und am Ziel gespeichert wurde.
+
+- **WUD ↔ WUX** erfordert die Option **Ergebnis überprüfen**. Nur die beim Start ausgewählten Dateien sind betroffen. Während der Verarbeitung hinzugefügte Dateien bleiben erhalten.
+- **WUA erstellen** berücksichtigt ausschließlich die tatsächlich archivierten Titelordner von Spiel, Update und DLC. Der gemeinsame Sammelordner und übersprungene Versionen bleiben erhalten. Unverpackte Zusatzdateien im Titelordner schützen die gesamte Gruppe. Reguläre Finder-Dateien namens `.DS_Store` können zusammen mit ihrem Ordner entfernt werden.
+- **WUA entpacken** betrifft das ursprüngliche WUA-Archiv. Die extrahierten Ordner bleiben am Ziel.
+
+Bei fehlgeschlagener Konvertierung, fehlender Prüfung oder während der Konvertierung geänderten Quelldaten bleiben die betroffenen Quellen erhalten. Ein Abbruch macht bereits abgeschlossene Löschungen nicht rückgängig. Bei einem Fehler während des Löschens können einzelne Dateien eines Ordners bereits entfernt sein. **Hinweise** zeigt die betroffenen Pfade und Fehler an.
+
 ## In Xcode starten
 
 1. Auf einem Mac mit Apple Silicon und Xcode 16 oder neuer `WudCompress.xcodeproj` öffnen.
@@ -33,7 +49,7 @@ Die interne Struktur folgt [Cemus Title Manager](https://github.com/cemu-project
 
 1. Eine oder mehrere WUA-Dateien ins Fenster ziehen. Für ganze Ordner zuerst **WUA entpacken** wählen. Die App findet auch WUA-Dateien in Unterordnern. Alternativ mit **⌘O** auswählen.
 2. In der Liste Spielicon und enthaltene Versionen prüfen. Standardmäßig erhält jedes Archiv einen eigenen Ordner neben der WUA-Datei. **Ändern…** wählt einen gemeinsamen Zielordner. Dabei bleibt die Ordnerstruktur ab dem hinzugefügten Quellordner erhalten. Belegte Namen erhalten eine Nummer.
-3. **WUA entpacken** anklicken. Die App prüft die SHA-256-Prüfsumme des Archivs, entpackt alle Einträge in einen temporären Ordner und vergleicht die geschriebenen Daten byteweise mit dem entpackten Inhalt. Erst nach Erfolg wird der Ordner unter dem endgültigen Namen sichtbar. **Im Finder zeigen** öffnet die Ergebnisse. Die WUA-Datei bleibt erhalten.
+3. **WUA entpacken** anklicken. Die App prüft die SHA-256-Prüfsumme des Archivs, entpackt alle Einträge in einen temporären Ordner und vergleicht die geschriebenen Daten byteweise mit dem entpackten Inhalt. Erst nach Erfolg wird der Ordner unter dem endgültigen Namen sichtbar. **Im Finder zeigen** öffnet die Ergebnisse. Die WUA-Datei bleibt standardmäßig erhalten.
 4. Bei einem Fehler zeigt **Fehler** den Grund an. Die Warteschlange fährt mit der nächsten WUA fort. **Abbrechen** verwirft den aktuellen temporären Ordner. Bereits abgeschlossene Ausgaben bleiben erhalten.
 
 Im Ausgabeordner benennt die App die Titelordner automatisch nach dem Muster `Spielname [Game] [0005000010144000]`, `Spielname [Update] [0005000e10144000]` und `Spielname [DLC] [0005000c10144000]`. Alle drei verwenden den Namen des zugehörigen Grundspiels, bevorzugt den englischen Langtitel aus `meta/meta.xml`. Fehlt der Name, prüft die App andere Namensfelder, die zugehörigen Zusatzinhalte und zuletzt den WUA-Dateinamen. Zeilenumbrüche und Sonderzeichen werden bereinigt. Die Titel-ID stammt jeweils aus dem Archivpfad. Bei mehreren Versionen derselben ID steht vor dem Typ zusätzlich die Version.

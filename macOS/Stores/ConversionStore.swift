@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 @Observable @MainActor
 final class ConversionStore {
+    let cleanup = SourceCleanup()
     enum FolderFilter: String, CaseIterable {
         case both = "Beide"
         case wud = "Nur WUD"
@@ -56,6 +57,7 @@ final class ConversionStore {
 
     func setFolderFilter(_ filter: FolderFilter) {
         guard !busy, filter != folderFilter else { return }
+        cleanup.mode = .keep
         folderFilter = filter
         setDirectory(directory)
         beginInspection()
@@ -72,10 +74,14 @@ final class ConversionStore {
     private(set) var busy = false
     private(set) var stopping = false
     private(set) var update: Update?
-    var verify = true
+    @ObservationIgnored private var cleanupAction: CleanupAction = .keep
+    @ObservationIgnored private var cleanupIDs = Set<UUID>()
+    var verify = true {
+        didSet { if !verify { cleanup.mode = .keep } }
+    }
     var error: String?
     @ObservationIgnored var afterStop: (() -> Void)?
-    @ObservationIgnored private var worker: Task<Int, Error>?
+    @ObservationIgnored private var worker: Task<VerifiedJob<Int>, Error>?
     @ObservationIgnored private var inspecting = false
     @ObservationIgnored private var runID = UUID()
 
@@ -123,6 +129,7 @@ final class ConversionStore {
     func enqueue(_ urls: [URL]) {
         guard !stopping, !urls.isEmpty else { return }
         if !busy && !scanning && !items.isEmpty && items.allSatisfy({ $0.output != nil }) { clear() }
+        if !busy { cleanup.added(urls) }
         pendingInputs += urls
         if !scanning { scanNext() }
     }
@@ -263,6 +270,7 @@ final class ConversionStore {
         guard !busy else { return }
         stopSearch()
         items.removeAll()
+        cleanup.reset()
         reserved.removeAll()
         discoveredFolders.removeAll()
         preparedRoots.removeAll()
@@ -272,7 +280,11 @@ final class ConversionStore {
 
     func start() {
         guard !busy, waitingCount > 0 else { return }
+        let queue = entries.filter { $0.state == .waiting }
+        guard let action = cleanup.begin(sources: queue.map(\.source), verified: verify) else { return }
         preparedRoots.removeAll()
+        cleanupAction = action
+        cleanupIDs = Set(queue.map(\.id))
         busy = true
         advance()
     }
@@ -287,6 +299,7 @@ final class ConversionStore {
             let id = UUID()
             runID = id
             let job = Converter(source: entry.source, destination: target, verify: verify)
+            let action = job.verify && cleanupIDs.contains(entry.id) ? cleanupAction : .keep
             let destination = directory
             let folders: Set<URL>
             if destination != nil, let root = entry.root, preparedRoots.insert(root).inserted {
@@ -307,18 +320,22 @@ final class ConversionStore {
                     }
                     try tree.ensureDirectory(for: entry.source.deletingLastPathComponent())
                 }
-                return try job.run(expected: info) { progress in
-                    Task { @MainActor in
-                        if self.runID == id && self.worker != nil { self.update = progress }
+                return try SourceCleanupJob.run(.file(entry.source), action: action) {
+                    let bytes = try job.run(expected: info) { progress in
+                        Task { @MainActor in
+                            if self.runID == id && self.worker != nil { self.update = progress }
+                        }
                     }
+                    return (bytes, target)
                 }
             }
             worker = task
             Task {
                 // Rows may only be appended while the queue runs, so index stays valid.
                 do {
-                    let bytes = try await task.value
-                    items[index].state = .finished(bytes: bytes, verified: job.verify)
+                    let result = try await task.value
+                    cleanup.record(result.report)
+                    items[index].state = .finished(bytes: result.value, verified: job.verify)
                 } catch is CancellationError {
                     items[index].state = .waiting
                 } catch {
@@ -331,6 +348,8 @@ final class ConversionStore {
             return
         }
         if scanning && !stopping { return }
+        cleanupAction = .keep
+        cleanupIDs.removeAll()
         busy = false
         stopping = false
         afterStop?()

@@ -3,6 +3,7 @@ import Observation
 
 @Observable @MainActor
 final class ArchiveStore {
+    let cleanup = SourceCleanup()
     enum Mode { case disc, pack, restore }
     var mode = Mode.disc
     private(set) var plans = [WUAPlan]()
@@ -19,7 +20,7 @@ final class ArchiveStore {
     @ObservationIgnored var afterStop: (() -> Void)?
     @ObservationIgnored private var roots = [URL]()
     @ObservationIgnored private var scanTask: Task<WUACatalog, Error>?
-    @ObservationIgnored private var worker: Task<Int, Error>?
+    @ObservationIgnored private var worker: Task<VerifiedJob<Int>, Error>?
     @ObservationIgnored private var operation = UUID()
 
     var busy: Bool { scanning || current != nil }
@@ -48,6 +49,7 @@ final class ArchiveStore {
 
     func reset() {
         guard !busy else { return }
+        cleanup.reset()
         plans = []
         roots = []
         notes = []
@@ -59,6 +61,7 @@ final class ArchiveStore {
 
     func scan(_ urls: [URL]) {
         guard !busy, !urls.isEmpty else { return }
+        cleanup.mode = .keep
         let folders = roots + urls
         scanning = true
         let task = Task.detached(priority: .userInitiated) { try WUACatalog.discover(folders) }
@@ -73,6 +76,8 @@ final class ArchiveStore {
                     error = tr("Keine entpackten Wii-U-Titel mit code, content und meta gefunden.")
                     return
                 }
+                cleanup.reset()
+                cleanup.added(folders)
                 roots = folders
                 plans = grouped.plans
                 notes = grouped.notes
@@ -89,6 +94,7 @@ final class ArchiveStore {
         if directory == nil { chooseDestination() }
         guard let directory else { return }
         let queue = pending
+        guard let action = cleanup.begin(sources: queue.flatMap { $0.titles.map(\.folder) }) else { return }
         current = queue[0].id
         Task {
             defer { worker = nil; current = nil; status = nil; finish() }
@@ -102,15 +108,19 @@ final class ArchiveStore {
                 let target = plan.output(in: directory)
                 let encoder = WUAEncoder(plan: plan, destination: target)
                 let task = Task.detached(priority: .userInitiated) { [self] in
-                    try encoder.run { value in
-                        Task { @MainActor in
-                            if self.current != nil && self.operation == id { self.status = value }
+                    try SourceCleanupJob.run(.titles(plan.titles.map(\.folder)), action: action) {
+                        let bytes = try encoder.run { value in
+                            Task { @MainActor in
+                                if self.current != nil && self.operation == id { self.status = value }
+                            }
                         }
+                        return (bytes, target)
                     }
                 }
                 worker = task
                 do {
-                    _ = try await task.value
+                    let result = try await task.value
+                    cleanup.record(result.report)
                     outputs[plan.id] = target
                 } catch is CancellationError {
                     break

@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 @Observable @MainActor
 final class RestoreStore {
+    let cleanup = SourceCleanup()
     struct Entry: Identifiable, Sendable {
         let source: URL
         let root: URL?
@@ -61,7 +62,7 @@ final class RestoreStore {
     var error: String?
     @ObservationIgnored var afterStop: (() -> Void)?
     @ObservationIgnored private var scanTask: Task<([Entry], [String]), Error>?
-    @ObservationIgnored private var worker: Task<URL, Error>?
+    @ObservationIgnored private var worker: Task<VerifiedJob<URL>, Error>?
     @ObservationIgnored private var operation = UUID()
 
     var busy: Bool { scanning || current != nil }
@@ -91,6 +92,7 @@ final class RestoreStore {
 
     func reset() {
         guard !busy else { return }
+        cleanup.reset()
         entries = []
         outputs = [:]
         failures = [:]
@@ -99,12 +101,14 @@ final class RestoreStore {
     func remove(_ id: URL) {
         guard !busy else { return }
         entries.removeAll { $0.id == id }
+        if entries.isEmpty { cleanup.reset() }
         outputs[id] = nil
         failures[id] = nil
     }
 
     func scan(_ urls: [URL]) {
         guard !busy, !urls.isEmpty else { return }
+        cleanup.added(urls)
         scanning = true
         let task = Task.detached(priority: .userInitiated) { try Entry.scan(urls) }
         scanTask = task
@@ -125,6 +129,7 @@ final class RestoreStore {
     func start() {
         guard !busy, !pending.isEmpty else { return }
         let queue = pending
+        guard let action = cleanup.begin(sources: queue.map(\.source)) else { return }
         let destination = directory
         current = queue[0].id
         Task {
@@ -137,15 +142,21 @@ final class RestoreStore {
                 failures[entry.id] = nil
                 status = nil
                 let task = Task.detached(priority: .userInitiated) { [self] in
-                    try entry.extract(in: destination) { value in
-                        Task { @MainActor in
-                            if self.current != nil && self.operation == id { self.status = value }
+                    try SourceCleanupJob.run(.file(entry.source), action: action) {
+                        let folder = try entry.extract(in: destination) { value in
+                            Task { @MainActor in
+                                if self.current != nil && self.operation == id { self.status = value }
+                            }
                         }
+                        return (folder, folder)
                     }
                 }
                 worker = task
-                do { outputs[entry.id] = try await task.value }
-                catch is CancellationError { break }
+                do {
+                    let result = try await task.value
+                    cleanup.record(result.report)
+                    outputs[entry.id] = result.value
+                } catch is CancellationError { break }
                 catch { failures[entry.id] = error.localizedDescription }
             }
         }

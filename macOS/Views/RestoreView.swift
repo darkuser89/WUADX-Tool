@@ -11,7 +11,7 @@ struct RestoreView: View {
                         .foregroundStyle(Color.accentColor).padding(.bottom, 6)
                     Text(tr("WUA-Dateien oder Ordner hierher ziehen")).font(.title3.bold())
                     Text(tr("Jeder Ordner erhält den Spielnamen, den Typ und die Titel-ID."))
-                    Text(tr("Die WUA-Dateien bleiben erhalten.")).foregroundStyle(.secondary)
+                    Text(tr("Standardmäßig bleiben die WUA-Dateien erhalten.")).foregroundStyle(.secondary)
                     Button(tr("Dateien oder Ordner auswählen…")) { store.chooseSources() }
                         .controlSize(.large).keyboardShortcut(.defaultAction).padding(.top, 8)
                         .disabled(store.busy)
@@ -55,6 +55,7 @@ struct RestoreView: View {
                     }.disabled(store.busy)
                 }
             }
+            CleanupControl(cleanup: store.cleanup, mode: .restore, canStart: !store.busy && !store.pending.isEmpty)
             if store.busy {
                 HStack {
                     VStack(spacing: 5) {
