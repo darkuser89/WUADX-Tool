@@ -23,12 +23,19 @@ final class RestoreStore {
             let result = ImageDiscovery.scan(urls, extensions: ["wua"])
             var notes = result.issues.map { "\($0.url.lastPathComponent) – \($0.message)" }
             var entries = [Entry]()
+            // Limit archive metadata and icon previews to two readers.
+            var pending = [FileJob<(titles: [String], icon: Data?)>]()
+            defer { for job in pending { _ = try? job.wait() } }
+            var upcoming = result.files.makeIterator()
             for file in result.files {
                 try Task.checkCancellation()
+                while pending.count < 2, let next = upcoming.next() {
+                    pending.append(FileJob { try WUAExtractor.preview(next) })
+                }
                 let root = result.roots.filter { file.pathComponents.starts(with: $0.pathComponents) }
                     .min { $0.pathComponents.count < $1.pathComponents.count }
                 do {
-                    let preview = try WUAExtractor.preview(file)
+                    let preview = try pending.removeFirst().wait()
                     entries.append(Entry(source: file, root: root,
                         titles: preview.titles, icon: preview.icon))
                 } catch is CancellationError { throw CancellationError() }

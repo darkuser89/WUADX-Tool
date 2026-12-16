@@ -132,7 +132,7 @@ struct ArchiveView: View {
             } else if let failure = store.failures[plan.id] {
                 Button(tr("Fehler")) { store.error = failure }.foregroundStyle(.orange)
             } else {
-                Button(tr("Details")) { store.error = plan.titles.map { "\($0.archiveRoot)\n\($0.folder.path)" }.joined(separator: "\n\n") }
+                Button(tr("Details")) { store.error = plan.titles.map { "\($0.archiveRoot) · \($0.regionName)\n\($0.folder.path)" }.joined(separator: "\n\n") }
             }
         }
         .lineLimit(1).padding(.horizontal, 14).frame(height: 83)

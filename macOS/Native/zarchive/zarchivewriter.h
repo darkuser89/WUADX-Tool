@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <zstd.h>
 #include <vector>
 #include <string_view>
 #include <unordered_map>
@@ -48,7 +49,8 @@ private:
 	void OutputData(const void* data, size_t length);
 	uint64_t GetCurrentOutputOffset() const;
 
-	void StoreBlock(const uint8_t* uncompressedData);
+	static constexpr size_t kLanes = 4;
+	void StoreBlocks(const uint8_t* input, size_t count);
 
 	void WriteOffsetRecords();
 	void WriteNameTable();
@@ -72,6 +74,7 @@ private:
 	// writes and compression
 	std::vector<uint8_t> m_currentWriteBuffer;
 	std::vector<uint8_t> m_compressionBuffer;
+	ZSTD_CCtx* m_contexts[kLanes]{};
 	uint64_t m_currentCompressedWriteIndex{ 0 }; // output file write index
 	uint64_t m_currentInputOffset{ 0 }; // current offset within uncompressed file data
 	// uncompressed-to-compressed offset records

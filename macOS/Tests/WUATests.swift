@@ -14,7 +14,7 @@ final class WUATests: XCTestCase {
     }
 
     @discardableResult private func title(_ name: String, _ kind: WiiTitle.Kind, key: String = "10144000",
-                                          version: UInt16 = 0, region: Int = 2) throws -> URL {
+                                          version: UInt16 = 0, region: Int = 2, productCode: String = "") throws -> URL {
         let path = root.appendingPathComponent(name)
         for subdirectory in ["meta", "code", "content/part", "content/empty"] {
             try FileManager.default.createDirectory(at: path.appendingPathComponent(subdirectory),
@@ -23,7 +23,7 @@ final class WUATests: XCTestCase {
         let appID = kind.rawValue + key
         let metaID = kind == .update ? "00050000" + key : appID
         let xml = "<app><title_id>\(appID)</title_id><title_version>\(String(format: "%04X", version))</title_version></app>"
-        let meta = "<menu><title_id>\(metaID)</title_id><shortname_de>Test:Spiel</shortname_de><region>\(region)</region></menu>"
+        let meta = "<menu><title_id>\(metaID)</title_id><product_code>\(productCode)</product_code><shortname_de>Test:Spiel</shortname_de><region>\(region)</region></menu>"
         try Data(xml.utf8).write(to: path.appendingPathComponent("code/app.xml"))
         try Data(meta.utf8).write(to: path.appendingPathComponent("meta/meta.xml"))
         try Data(repeating: UInt8(version), count: 613987).write(to: path.appendingPathComponent("content/part/data.bin"))
@@ -106,6 +106,44 @@ final class WUATests: XCTestCase {
         XCTAssertEqual(result.notes.count, 3)
     }
 
+    func testJapaneseRunbowIncludesARNJDLCAndPreservesMetadata() throws {
+        let key = "101dd700"
+        try title("Runbow", .game, key: key, version: 1, region: 1, productCode: "WUP-P-ARNJ")
+        try title("patch", .update, key: key, version: 49, region: 1, productCode: "WUP-P-ARNJ")
+        let dlc = try title("extra", .dlc, key: key, version: 16, region: 4, productCode: "WUP-M-ARNJ")
+        let grouped = try WUACatalog.discover([root]).grouped()
+        XCTAssertEqual(grouped.notes, [])
+        let plan = try XCTUnwrap(grouped.plans.first)
+        XCTAssertEqual(plan.titles.map(\.version), [1, 49, 16])
+        let target = plan.output(in: root)
+        _ = try WUAEncoder(plan: plan, destination: target).run()
+        let folder = try WUAExtractor(source: target, directory: root).run()
+        let restored = try XCTUnwrap(WUACatalog.discover([folder]).grouped().plans.first)
+        XCTAssertEqual(restored.titles.map(\.archiveRoot), plan.titles.map(\.archiveRoot))
+        let extra = try XCTUnwrap(restored.dlc)
+        XCTAssertEqual(extra.region, 4)
+        XCTAssertTrue(FileManager.default.contentsEqual(atPath: dlc.path, andPath: extra.folder.path))
+    }
+
+    func testRunbowExceptionRequiresBothIDsProductCodesAndRegions() throws {
+        let key = "101dd700"
+        try title("game", .game, key: key, region: 1, productCode: "WUP-P-ARNJ")
+        try title("wrongDLC", .dlc, key: key, region: 4, productCode: "WUP-M-ARNP")
+        try title("wrongMask", .dlc, key: key, region: 2, productCode: "WUP-M-ARNJ")
+        try title("wrongUpdate", .update, key: key, region: 4, productCode: "WUP-M-ARNJ")
+        try title("otherGame", .game, region: 1, productCode: "WUP-P-ARNJ")
+        try title("otherDLC", .dlc, region: 4, productCode: "WUP-M-ARNJ")
+        let grouped = try WUACatalog.discover([root]).grouped()
+        XCTAssertEqual(grouped.plans.count, 2)
+        XCTAssertTrue(grouped.plans.allSatisfy { $0.titles.count == 1 })
+        XCTAssertEqual(grouped.notes.count, 2)
+        let game = try title("wrongGameCode", .game, key: key, region: 1, productCode: "WUP-P-ARNP")
+        let extra = try title("rightDLC", .dlc, key: key, region: 4, productCode: "WUP-M-ARNJ")
+        let selection = try WUACatalog.discover([game, extra]).grouped()
+        XCTAssertEqual(selection.notes.count, 1)
+        XCTAssertNil(selection.plans.first?.dlc)
+    }
+
     private func sampleArchive() throws -> URL {
         let game = try title("game", .game)
         try title("update", .update, version: 16)
@@ -167,12 +205,9 @@ final class WUATests: XCTestCase {
 
     func testRestoreNamesMissingMetadataAndMultipleVersions() throws {
         let folders = ["0005000E10144000_v16", "0005000e10144000_v32"]
-        for name in folders {
-            try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: false)
-        }
         let archive = root.appendingPathComponent("Example Game [USA] [0005000010144000].wua")
-        try RestoredTitleFolders.rename(in: root, roots: folders, archive: archive)
-        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), [
+        let names = try RestoredTitleFolders.components(roots: folders, archive: archive) { _ in nil }
+        XCTAssertEqual(Set(names.values), [
             "Example Game [v16] [Update] [0005000e10144000]",
             "Example Game [v32] [Update] [0005000e10144000]"
         ])
@@ -209,7 +244,7 @@ final class WUATests: XCTestCase {
 
     func testCancelledExtractionLeavesNoPartialFolder() async throws {
         let archive = try sampleArchive()
-        let job = WUAExtractor(source: archive, directory: root)
+        let job = WUAExtractor(source: archive, directory: root, parallelWrites: true)
         let task = Task.detached {
             try job.run { status in
                 if status.fraction > 0.25 { withUnsafeCurrentTask { $0?.cancel() } }
@@ -396,5 +431,104 @@ final class WUATests: XCTestCase {
         XCTAssertEqual(result.report.warnings.count, 2)
         XCTAssertTrue(FileManager.default.fileExists(atPath: game.path))
         XCTAssertEqual(try Data(contentsOf: extra), Data([42]))
+    }
+
+    func testNetworkArchiveRoundTripMatchesSerialOutput() throws {
+        let game = try title("game", .game)
+        let content = game.appendingPathComponent("content")
+        for index in 0..<18 {
+            try Data(repeating: UInt8(index), count: index * 65537)
+                .write(to: content.appendingPathComponent("sample-\(index)"))
+        }
+        // Exercise the non-buffered path and several full native output buffers.
+        var large = Data(count: 5 * 1024 * 1024 + 19)
+        large.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
+        try large.write(to: content.appendingPathComponent("large.bin"))
+        let plan = try XCTUnwrap(WUACatalog.discover([root, game]).grouped().plans.first)
+        let normal = root.appendingPathComponent("serial.wua")
+        let network = root.appendingPathComponent("network.wua")
+        _ = try WUAEncoder(plan: plan, destination: normal, prefetchFiles: false).run()
+        _ = try WUAEncoder(plan: plan, destination: network, prefetchFiles: true).run()
+        XCTAssertEqual(try Data(contentsOf: normal), try Data(contentsOf: network))
+        let output = try WUAExtractor(source: network, directory: root, parallelWrites: true).run()
+        let restored = try XCTUnwrap(WUACatalog.discover([output]).titles.first)
+        XCTAssertTrue(FileManager.default.contentsEqual(atPath: game.path, andPath: restored.folder.path))
+    }
+
+    func testPrefetchedVerificationDetectsModifiedInput() throws {
+        let game = try title("game", .game)
+        let plan = try XCTUnwrap(WUACatalog.discover([game]).grouped().plans.first)
+        let output = plan.output(in: root)
+        let encoder = WUAEncoder(plan: plan, destination: output, prefetchFiles: true)
+        var changed = false
+        XCTAssertThrowsError(try encoder.run { status in
+            if status.checking && !changed {
+                changed = true
+                do { try Data([4, 5, 6]).write(to: game.appendingPathComponent("code/test.rpx")) }
+                catch { XCTFail(error.localizedDescription) }
+            }
+        })
+        XCTAssertTrue(changed)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["game"])
+    }
+
+    func testLostReaversNoticesWithNoContentRoundTrip() throws {
+        let cases = [("101F0A00", 1), ("10204F00", 2), ("10204500", 4)]
+        let fm = FileManager.default
+        for (key, region) in cases {
+            let folder = try title(key, .game, key: key, region: region)
+            try fm.removeItem(at: folder.appendingPathComponent("content"))
+        }
+        let selection = try WUACatalog.discover([root]).grouped()
+        XCTAssertEqual(selection.notes, [])
+        XCTAssertEqual(selection.plans.count, 3)
+        for plan in selection.plans {
+            XCTAssertFalse(plan.game.hasContentFolder)
+            let destination = plan.output(in: root)
+            _ = try WUAEncoder(plan: plan, destination: destination, prefetchFiles: true).run()
+            XCTAssertFalse(fm.fileExists(atPath: plan.game.folder.appendingPathComponent("content").path))
+            let restored = try WUAExtractor(source: destination, directory: root).run()
+            let extracted = try XCTUnwrap(WUACatalog.discover([restored]).titles.first)
+            XCTAssertEqual(extracted.titleID, plan.game.titleID)
+            XCTAssertTrue(extracted.hasContentFolder)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: extracted.folder.appendingPathComponent("content").path), [])
+            for part in ["code", "meta"] {
+                XCTAssertTrue(fm.contentsEqual(atPath: plan.game.folder.appendingPathComponent(part).path,
+                                               andPath: extracted.folder.appendingPathComponent(part).path))
+            }
+        }
+    }
+
+    func testMissingContentExceptionUsesFullIDAndRejectsLinks() throws {
+        let fm = FileManager.default
+        let fake = try title("LOST REAVERS NOTICE", .game, key: "1018d900")
+        let update = try title("update", .update, key: "101f0a00")
+        let dlc = try title("dlc", .dlc, key: "10204500")
+        for folder in [fake, update, dlc] {
+            try fm.removeItem(at: folder.appendingPathComponent("content"))
+            XCTAssertThrowsError(try WiiTitle(folder: folder))
+        }
+        let notice = try title("notice", .game, key: "10204f00")
+        let content = notice.appendingPathComponent("content")
+        try fm.removeItem(at: content)
+        try fm.createSymbolicLink(at: content, withDestinationURL: root.appendingPathComponent("missing"))
+        XCTAssertThrowsError(try WiiTitle(folder: notice))
+        try fm.removeItem(at: content)
+        try Data([1]).write(to: content)
+        XCTAssertThrowsError(try WiiTitle(folder: notice))
+    }
+
+    func testNoticeKeepsExistingContentAndRejectsDisappearance() throws {
+        let folder = try title("notice", .game, key: "101f0a00")
+        let plan = try XCTUnwrap(WUACatalog.discover([folder]).grouped().plans.first)
+        let destination = plan.output(in: root)
+        _ = try WUAEncoder(plan: plan, destination: destination).run()
+        let restored = try WUAExtractor(source: destination, directory: root).run()
+        let extracted = try XCTUnwrap(WUACatalog.discover([restored]).titles.first)
+        XCTAssertTrue(FileManager.default.contentsEqual(atPath: folder.path, andPath: extracted.folder.path))
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("content"))
+        let second = plan.output(in: root)
+        XCTAssertThrowsError(try WUAEncoder(plan: plan, destination: second).run())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
     }
 }

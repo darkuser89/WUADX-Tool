@@ -68,42 +68,71 @@ struct Converter {
         var lookup = [SHA256.Digest: UInt32](minimumCapacity: count)
         var table = [UInt32]()
         table.reserveCapacity(count)
-        var stored: UInt32 = 0
-        var buffer = [UInt8](repeating: 0, count: block)
-        var previous = buffer
+        // A WUX sector stays 32 KiB. Transfer up to 64 sectors at once and
+        // compare duplicates in the pending output before reading from disk.
+        let batch = 64 * block
+        var inputBytes = [UInt8](repeating: 0, count: batch)
+        var pending = [UInt8](repeating: 0, count: batch)
+        var previous = [UInt8](repeating: 0, count: block)
         var cached: UInt32?
+        var written = 0
+        var used = 0
         var nextReport = 0
-        for i in 0..<count {
+        func flush() throws {
+            guard used > 0 else { return }
+            try pending.withUnsafeBytes {
+                try output.write(UnsafeRawBufferPointer(rebasing: $0[..<used]), at: start + written)
+            }
+            written += used
+            used = 0
+        }
+        for offset in stride(from: 0, to: length, by: batch) {
             try Task.checkCancellation()
-            let offset = i * block
             if offset >= nextReport {
                 progress(Update(phase: .compress, completed: offset, total: length))
-                nextReport = offset + max(block, length / 1000)
+                nextReport = offset + max(batch, length / 1000)
             }
-            let used = min(block, length - offset)
-            try buffer.withUnsafeMutableBytes { bytes in
-                try input.file.read(into: UnsafeMutableRawBufferPointer(rebasing: bytes[..<used]), at: offset)
-                if used < block { bytes[used...].initializeMemory(as: UInt8.self, repeating: 0) }
-            }
-            let digest = SHA256.hash(data: buffer)
-            if let index = lookup[digest] {
-                // Equality is always checked, even if the final verification is disabled.
-                if cached != index {
-                    try previous.withUnsafeMutableBytes {
-                        try output.read(into: $0, at: start + Int(index) * block)
+            let size = min(batch, length - offset)
+            try inputBytes.withUnsafeMutableBytes { bytes in
+                try input.file.read(into: UnsafeMutableRawBufferPointer(rebasing: bytes[..<size]), at: offset)
+                let end = ((size + block - 1) / block) * block
+                if size < end { bytes[size..<end].initializeMemory(as: UInt8.self, repeating: 0) }
+                for pos in stride(from: 0, to: size, by: block) {
+                    let sector = UnsafeRawBufferPointer(rebasing: bytes[pos..<(pos + block)])
+                    let digest = SHA256.hash(data: sector)
+                    if let index = lookup[digest] {
+                        let location = Int(index) * block
+                        let equal: Bool
+                        if location >= written {
+                            equal = pending.withUnsafeBytes {
+                                memcmp($0.baseAddress! + (location - written), sector.baseAddress!, block) == 0
+                            }
+                        } else {
+                            if cached != index {
+                                try previous.withUnsafeMutableBytes {
+                                    try output.read(into: $0, at: start + location)
+                                }
+                                cached = index
+                            }
+                            equal = previous.withUnsafeBytes { memcmp($0.baseAddress!, sector.baseAddress!, block) == 0 }
+                        }
+                        if equal {
+                            table.append(index.littleEndian)
+                            continue
+                        }
                     }
-                    cached = index
-                }
-                if previous == buffer {
-                    table.append(index.littleEndian)
-                    continue
+                    let stored = UInt32((written + used) / block)
+                    pending.withUnsafeMutableBytes { buffer in
+                        buffer.baseAddress!.advanced(by: used).copyMemory(from: sector.baseAddress!, byteCount: block)
+                    }
+                    lookup[digest] = stored
+                    table.append(stored.littleEndian)
+                    used += block
+                    if used == batch { try flush() }
                 }
             }
-            try buffer.withUnsafeBytes { try output.write($0, at: start + Int(stored) * block) }
-            lookup[digest] = stored
-            table.append(stored.littleEndian)
-            stored += 1
         }
+        try flush()
         try table.withUnsafeBytes { try output.write($0, at: WUX.headerSize) }
         progress(Update(phase: .compress, completed: length, total: length))
     }
@@ -112,7 +141,7 @@ struct Converter {
                         progress: (Update) -> Void) throws {
         let phase: Update.Phase = other == nil ? .decompress : .verify
         let length = input.info.originalBytes
-        let chunk = 1024 * 1024 + 19 // Cross sector boundaries during verification.
+        let chunk = 2 * 1024 * 1024
         var left = [UInt8](repeating: 0, count: chunk)
         var right = left
         var nextReport = 0

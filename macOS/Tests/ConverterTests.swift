@@ -110,4 +110,66 @@ final class ConverterTests: XCTestCase {
         })
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["f.wud"])
     }
+
+    func testNetworkPublishFileAndFolder() throws {
+        let data = Data(repeating: 17, count: 65537)
+        let temp = url(".file.part"), output = url("Spiel ’94 [JPN].wua")
+        try data.write(to: temp)
+        try DiskFile.publishWithReservation(temp, to: output)
+        XCTAssertEqual(try Data(contentsOf: output), data)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: temp.path))
+
+        let staging = url(".folder.part"), destination = url("Spiel [Game]")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        try data.write(to: staging.appendingPathComponent("content.bin"))
+        try DiskFile.publishWithReservation(staging, to: destination)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("content.bin")), data)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+    }
+
+    func testNetworkPublishPreservesExistingNamesAndLinks() throws {
+        let temp = url(".file.part"), output = url("game.wua"), link = url("alias.wua")
+        try Data([1]).write(to: temp)
+        try Data([2]).write(to: output)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: output)
+        for target in [output, link] {
+            XCTAssertThrowsError(try DiskFile.publishWithReservation(temp, to: target))
+        }
+        XCTAssertEqual(try Data(contentsOf: output), Data([2]))
+        XCTAssertEqual(try Data(contentsOf: temp), Data([1]))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), output.path)
+        let staging = url(".folder.part"), destination = url("existing")
+        for directory in [staging, destination] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+        XCTAssertThrowsError(try DiskFile.publishWithReservation(staging, to: destination))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staging.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.path))
+    }
+
+    func testNetworkPublishFailureOnlyRemovesEmptyReservation() throws {
+        let staging = url(".folder.part")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        let child = staging.appendingPathComponent("reserved")
+        // A directory cannot be moved into itself. Force rename to fail after mkdir.
+        XCTAssertThrowsError(try DiskFile.publishWithReservation(staging, to: child))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: staging.path), [])
+    }
+
+    func testSectorBatchesAcrossRepeatsAndPartialReads() throws {
+        let block = WUX.sectorSize
+        var data = Data()
+        let order = Array(0..<63) + [2, 63, 2, 2, 2] + Array(64..<137) + Array(repeating: 135, count: 70)
+        for n in order { data.append(Data(repeating: UInt8(n), count: block)) }
+        data.append(Data([12, 13, 14]))
+        try data.write(to: url("test.wud"))
+        _ = try Converter(source: url("test.wud"), destination: url("packed.wux")).run()
+        let packed = try DiscImage(url("packed.wux"))
+        XCTAssertEqual(packed.info.diskBytes, 139 * block)
+        var slice = Data(count: data.count - 11)
+        try slice.withUnsafeMutableBytes { try packed.read(into: $0, at: 11) }
+        XCTAssertEqual(slice, data.dropFirst(11))
+        _ = try Converter(source: url("packed.wux"), destination: url("restored.wud")).run()
+        XCTAssertEqual(try Data(contentsOf: url("restored.wud")), data)
+    }
 }

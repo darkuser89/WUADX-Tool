@@ -90,13 +90,30 @@ struct DiscImage {
     }
 
     func read(into buffer: UnsafeMutableRawBufferPointer, at offset: Int) throws {
+        guard offset >= 0, offset <= info.originalBytes, buffer.count <= info.originalBytes - offset else {
+            throw ConversionError(tr("Unerwartetes Dateiende in „%@“.", file.url.lastPathComponent))
+        }
         guard info.compressed else { return try file.read(into: buffer, at: offset) }
         var done = 0
         while done < buffer.count {
             let position = offset + done
             let intra = position % sector
             let index = Int(table[position / sector])
-            let count = min(sector - intra, buffer.count - done)
+            let remaining = buffer.count - done
+            var count = min(sector - intra, remaining)
+            // Collapse adjacent physical sectors into a single pread. A run
+            // of identical logical sectors needs only one physical read.
+            if intra == 0 && done >= sector && table[position / sector - 1] == table[position / sector] {
+                let target = buffer.baseAddress!.advanced(by: done)
+                target.copyMemory(from: target.advanced(by: -sector), byteCount: count)
+                done += count
+                continue
+            }
+            var next = position / sector + 1
+            while count < remaining && table[next] == table[next - 1] + 1 {
+                count += min(sector, remaining - count)
+                next += 1
+            }
             let slice = UnsafeMutableRawBufferPointer(rebasing: buffer[done..<(done + count)])
             try file.read(into: slice, at: start + index * sector + intra)
             done += count

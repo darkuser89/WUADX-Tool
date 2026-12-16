@@ -47,9 +47,9 @@ private final class WUAReader {
         }
     }
 
-    func icon(_ title: Node) throws -> Data? {
+    func metadata(_ title: Node, file: String, sizes: ClosedRange<Int>) throws -> Data? {
         var node = title
-        for name in ["meta", "icontex.tga"] {
+        for name in ["meta", file] {
             var found: Node?
             for index in 0..<wcCount(raw, node.handle) {
                 try Task.checkCancellation()
@@ -59,7 +59,7 @@ private final class WUAReader {
             guard let found else { return nil }
             node = found
         }
-        guard (18...1_048_576).contains(node.length), wcSelect(raw, node.handle) else { return nil }
+        guard sizes.contains(node.length), wcSelect(raw, node.handle) else { return nil }
         var data = Data(count: node.length)
         guard data.withUnsafeMutableBytes({ wcRead(raw, 0, $0.baseAddress, $0.count) }) else { return nil }
         return data
@@ -74,6 +74,7 @@ struct WUAExtractor: Sendable {
 
     let source: URL
     let directory: URL
+    var parallelWrites: Bool? = nil
 
     static func preview(_ source: URL) throws -> (titles: [String], icon: Data?) {
         let reader = try WUAReader(source)
@@ -89,7 +90,7 @@ struct WUAExtractor: Sendable {
         }
         for prefix in ["00050000", "0005000e"] {
             if let title = titles.first(where: { $0.name.lowercased().hasPrefix(prefix) }),
-               let data = try? reader.icon(title) { return (labels, data) }
+               let data = try? reader.metadata(title, file: "icontex.tga", sizes: 18...1_048_576) { return (labels, data) }
         }
         return (labels, nil)
     }
@@ -137,12 +138,19 @@ struct WUAExtractor: Sendable {
         try Task.checkCancellation()
         let reader = try WUAReader(source)
         let titles = try reader.titles()
+        // Choose names from the checked archive before creating any files.
+        // Moving populated title directories is particularly costly on SMB.
+        let names = try RestoredTitleFolders.components(roots: titles.map(\.name), archive: source) { root in
+            guard let title = titles.first(where: { $0.name == root }) else { return nil }
+            return try reader.metadata(title, file: "meta.xml", sizes: 1...2_097_152)
+        }
         let staging = directory.appendingPathComponent(".\(UUID().uuidString).part", isDirectory: true)
         var total = 0
         func walk(_ node: WUAReader.Node, _ parent: URL, _ depth: Int, write: Bool) throws {
             try Task.checkCancellation()
             guard depth <= 128 else { throw ConversionError(tr("Zu viele verschachtelte Unterordner.")) }
-            let url = parent.appendingPathComponent(node.name, isDirectory: node.length < 0)
+            let component = depth == 0 ? (names[node.name] ?? node.name) : node.name
+            let url = parent.appendingPathComponent(component, isDirectory: node.length < 0)
             guard url.path.utf8.count < Int(PATH_MAX) else { throw ConversionError(tr("Der Zielpfad ist zu lang.")) }
             if !write { total += max(0, node.length) }
             if node.length < 0 {
@@ -154,40 +162,57 @@ struct WUAExtractor: Sendable {
                 try extract(node, to: url)
             }
         }
-        var buffer = [UInt8](repeating: 0, count: 512 * 1024)
-        var check = buffer
+        let network = parallelWrites ?? DiskFile.isRemote(directory)
+        let chunk = 4 * 1024 * 1024
+        var buffer = Data(count: chunk)
+        var check = Data(count: chunk)
+        var pending = [FileJob<Int>]()
         var done = 0
         var next = 0
+        func report(_ size: Int) {
+            done += size
+            if done >= next {
+                progress(Status(phase: tr("Entpacken und prüfen"), fraction: 0.25 + 0.75 * Double(done) / Double(total)))
+                next = done + max(524288, total / 750)
+            }
+        }
         func extract(_ node: WUAReader.Node, to url: URL) throws {
             guard wcSelect(reader.raw, node.handle) else { throw ConversionError(tr("Dateieintrag fehlt.")) }
+            func read(_ bytes: inout Data, at offset: Int, size: Int) throws {
+                guard size > 0 else { return }
+                try bytes.withUnsafeMutableBytes { part in
+                    guard wcRead(reader.raw, UInt64(offset), part.baseAddress, size) else {
+                        throw ConversionError(tr("Fehler beim Entpacken von „%@“.", node.name))
+                    }
+                }
+            }
+            if network && node.length <= chunk {
+                // Only the archive worker accesses wcRead. Independent writers
+                // can overlap the network round trips for open, verify and sync.
+                if pending.count == 4 { report(try pending.removeFirst().wait()) }
+                try Task.checkCancellation()
+                var data = Data(count: node.length)
+                try read(&data, at: 0, size: node.length)
+                pending.append(FileJob { [data] in
+                    let output = try DiskFile(url, create: true)
+                    var copy = Data(count: data.count)
+                    try Self.writeChecked(data, size: data.count, to: output, at: 0, check: &copy)
+                    try Self.finish(output, size: data.count)
+                    return data.count
+                })
+                return
+            }
             let output = try DiskFile(url, create: true)
             var offset = 0
             while offset < node.length {
                 try Task.checkCancellation()
-                let size = min(buffer.count, node.length - offset)
-                try buffer.withUnsafeMutableBytes { bytes in
-                    let part = UnsafeMutableRawBufferPointer(rebasing: bytes[..<size])
-                    guard wcRead(reader.raw, UInt64(offset), part.baseAddress, size) else {
-                        throw ConversionError(tr("Fehler beim Entpacken von „%@“.", node.name))
-                    }
-                    try output.write(UnsafeRawBufferPointer(part), at: offset)
-                    try check.withUnsafeMutableBytes { bytes in
-                        let copy = UnsafeMutableRawBufferPointer(rebasing: bytes[..<size])
-                        try output.read(into: copy, at: offset)
-                        guard memcmp(part.baseAddress!, copy.baseAddress!, size) == 0 else {
-                            throw ConversionError(tr("Prüfung von „%@“ fehlgeschlagen.", node.name))
-                        }
-                    }
-                }
+                let size = min(chunk, node.length - offset)
+                try read(&buffer, at: offset, size: size)
+                try Self.writeChecked(buffer, size: size, to: output, at: offset, check: &check)
                 offset += size
-                done += size
-                if done >= next {
-                    progress(Status(phase: tr("Entpacken und prüfen"), fraction: 0.25 + 0.75 * Double(done) / Double(total)))
-                    next = done + max(524288, total / 750)
-                }
+                report(size)
             }
-            guard try output.length() == node.length else { throw ConversionError(tr("Dateigröße stimmt nicht.")) }
-            try output.finish()
+            try Self.finish(output, size: node.length)
         }
 
         for title in titles { try walk(title, staging, 0, write: false) }
@@ -199,9 +224,11 @@ struct WUAExtractor: Sendable {
         try Self.makeFolder(staging)
         var published = false
         defer { if !published { try? manager.removeItem(at: staging) } }
+        // Drain every writer before cleanup, including on failure or cancellation.
+        defer { for job in pending { _ = try? job.wait() } }
         for title in titles { try walk(title, staging, 0, write: true) }
+        while !pending.isEmpty { report(try pending.removeFirst().wait()) }
         try Task.checkCancellation()
-        try RestoredTitleFolders.rename(in: staging, roots: titles.map(\.name), archive: source)
         let latest = try URL(fileURLWithPath: source.path).resourceValues(forKeys: keys)
         guard original.fileSize == latest.fileSize, original.contentModificationDate == latest.contentModificationDate,
               original.fileResourceIdentifier?.isEqual(latest.fileResourceIdentifier) != false else {
@@ -221,6 +248,25 @@ struct WUAExtractor: Sendable {
             progress(Status(phase: tr("Geprüft"), fraction: 1))
             return output
         }
+    }
+
+    private static func writeChecked(_ data: Data, size: Int, to output: DiskFile, at offset: Int,
+                                     check: inout Data) throws {
+        guard size > 0 else { return }
+        try data.withUnsafeBytes { bytes in
+            try output.write(UnsafeRawBufferPointer(rebasing: bytes[..<size]), at: offset)
+            try check.withUnsafeMutableBytes { copy in
+                try output.read(into: UnsafeMutableRawBufferPointer(rebasing: copy[..<size]), at: offset)
+                guard memcmp(bytes.baseAddress!, copy.baseAddress!, size) == 0 else {
+                    throw ConversionError(tr("Prüfung von „%@“ fehlgeschlagen.", output.url.lastPathComponent))
+                }
+            }
+        }
+    }
+
+    private static func finish(_ output: DiskFile, size: Int) throws {
+        guard try output.length() == size else { throw ConversionError(tr("Dateigröße stimmt nicht.")) }
+        try output.finish()
     }
 
     private static func makeFolder(_ url: URL) throws {

@@ -1,6 +1,8 @@
 #include "ArchiveBridge.h"
 #include "zarchive/zarchivereader.h"
 #include "zarchive/zarchivewriter.h"
+#include <algorithm>
+#include <cstring>
 #include <cerrno>
 #include <unistd.h>
 
@@ -8,6 +10,9 @@
 struct WCWriter {
     int fd;
     int error = 0;
+    // Aggregate the small compressed blocks and metadata into sequential writes.
+    uint8_t buffer[1024 * 1024];
+    size_t used = 0;
     ZArchiveWriter archive;
 
     explicit WCWriter(int descriptor) : fd(descriptor), archive(begin, output, this) {}
@@ -16,12 +21,24 @@ struct WCWriter {
         auto& writer = *static_cast<WCWriter*>(context);
         auto src = static_cast<const uint8_t*>(bytes);
         while (remaining && !writer.error) {
-            ssize_t n = write(writer.fd, src, remaining);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) { writer.error = n == 0 ? EIO : errno; return; }
-            src += n;
-            remaining -= n;
+            const size_t count = std::min(remaining, sizeof(writer.buffer) - writer.used);
+            std::memcpy(writer.buffer + writer.used, src, count);
+            writer.used += count;
+            src += count;
+            remaining -= count;
+            if (writer.used == sizeof(writer.buffer)) writer.flush();
         }
+    }
+
+    void flush() {
+        size_t done = 0;
+        while (done < used && !error) {
+            ssize_t n = write(fd, buffer + done, used - done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { error = n == 0 ? EIO : errno; return; }
+            done += n;
+        }
+        used = 0;
     }
 };
 struct WCReader {
@@ -43,7 +60,7 @@ bool wcAppend(WCWriter* w, const void* data, size_t count) {
     catch (...) { return false; }
 }
 bool wcFinish(WCWriter* w) {
-    try { w->archive.Finalize(); return !w->error; }
+    try { w->archive.Finalize(); w->flush(); return !w->error; }
     catch (...) { return false; }
 }
 WCReader* wcOpen(const char* path) {

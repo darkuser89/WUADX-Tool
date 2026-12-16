@@ -1,7 +1,7 @@
 import Foundation
 
 struct WUAEncoder {
-    struct Member {
+    struct Member: Sendable {
         let url: URL
         let path: String
         let length: Int?
@@ -17,6 +17,7 @@ struct WUAEncoder {
 
     let plan: WUAPlan
     let destination: URL
+    var prefetchFiles: Bool? = nil
 
     private func manifest() throws -> [Member] {
         var members = [Member]()
@@ -42,7 +43,8 @@ struct WUAEncoder {
 
         for title in plan.titles {
             let current = try WiiTitle(folder: title.folder)
-            guard current.archiveRoot == title.archiveRoot, current.region == title.region else {
+            guard current.archiveRoot == title.archiveRoot, current.region == title.region,
+                  current.productCode == title.productCode, current.hasContentFolder == title.hasContentFolder else {
                 throw ConversionError(tr("Titeldaten wurden geändert. Bitte neu einlesen."))
             }
             members.append(Member(url: title.folder, path: title.archiveRoot, length: nil))
@@ -52,7 +54,13 @@ struct WUAEncoder {
                     .starts(with: folder.resolvingSymlinksInPath().pathComponents) else {
                     throw ConversionError(tr("Bitte einen Zielordner außerhalb von code, content und meta wählen."))
                 }
-                try collect(folder, title.archiveRoot + "/" + name)
+                let path = title.archiveRoot + "/" + name
+                if name == "content" && !current.hasContentFolder {
+                    // Emit and verify an empty directory in the archive only.
+                    members.append(Member(url: folder, path: path, length: nil))
+                } else {
+                    try collect(folder, path)
+                }
             }
         }
         return members
@@ -74,7 +82,8 @@ struct WUAEncoder {
             let code = wcError(writer)
             return code != 0 ? DiskFile.failure(destination, code) : ConversionError(tr("Fehler beim Schreiben des Archivs."))
         }
-        var block = [UInt8](repeating: 0, count: 512 * 1024)
+        let prefetch = prefetchFiles ?? plan.titles.contains { DiskFile.isRemote($0.folder) }
+        var block = [UInt8](repeating: 0, count: 2 * 1024 * 1024)
         var check = block
 
         // Verify the complete tree and every original byte through ZArchive's reader.
@@ -82,7 +91,26 @@ struct WUAEncoder {
             var completed = 0
             var next = 0
             progress(Status(checking: reader != nil, bytes: 0, total: total))
-            for member in members {
+            // Read a few independent NAS files ahead, in both passes. Preserve
+            // archive order and stream large members with constant memory.
+            var pending = [Int: FileJob<Data>]()
+            defer { for job in pending.values { _ = try? job.wait() } }
+            var upcoming = 0
+            for (index, member) in members.enumerated() {
+                try Task.checkCancellation()
+                while prefetch && upcoming < members.count && upcoming < index + 4 {
+                    let key = upcoming
+                    upcoming += 1
+                    let item = members[key]
+                    guard let size = item.length, size <= block.count else { continue }
+                    pending[key] = FileJob {
+                        let source = try DiskFile(item.url)
+                        guard try source.length() == size else { throw ConversionError(tr("Größe geändert: %@", item.path)) }
+                        var bytes = Data(count: size)
+                        try bytes.withUnsafeMutableBytes { try source.read(into: $0, at: 0) }
+                        return bytes
+                    }
+                }
                 try Task.checkCancellation()
                 if let reader {
                     guard wcLookup(reader, member.path, member.length == nil, UInt64(member.length ?? 0)) else {
@@ -92,15 +120,14 @@ struct WUAEncoder {
                     throw ConversionError(tr("Eintrag kann nicht angelegt werden: %@", member.path))
                 }
                 guard let size = member.length else { continue }
-                let source = try DiskFile(member.url)
-                guard try source.length() == size else { throw ConversionError(tr("Größe geändert: %@", member.path)) }
+                let loaded = try pending.removeValue(forKey: index)?.wait()
+                let source = loaded == nil ? try DiskFile(member.url) : nil
+                if let source, try source.length() != size { throw ConversionError(tr("Größe geändert: %@", member.path)) }
                 var offset = 0
                 while offset < size {
                     try Task.checkCancellation()
                     let length = min(size - offset, block.count)
-                    try block.withUnsafeMutableBytes { buffer in
-                        let slice = UnsafeMutableRawBufferPointer(rebasing: buffer[..<length])
-                        try source.read(into: slice, at: offset)
+                    func transferBytes(_ slice: UnsafeRawBufferPointer) throws {
                         if let reader {
                             try check.withUnsafeMutableBytes { other in
                                 guard wcRead(reader, UInt64(offset), other.baseAddress, length),
@@ -109,6 +136,15 @@ struct WUAEncoder {
                                 }
                             }
                         } else if !wcAppend(writer, slice.baseAddress, length) { throw writeIssue() }
+                    }
+                    if let loaded {
+                        try loaded.withUnsafeBytes(transferBytes)
+                    } else if let source {
+                        try block.withUnsafeMutableBytes { buffer in
+                            let slice = UnsafeMutableRawBufferPointer(rebasing: buffer[..<length])
+                            try source.read(into: slice, at: offset)
+                            try transferBytes(UnsafeRawBufferPointer(slice))
+                        }
                     }
                     offset += length
                     completed += length
@@ -126,11 +162,20 @@ struct WUAEncoder {
         guard wcFinish(writer) else { throw writeIssue() }
         let length = try output.length()
         try output.finish()
-        guard let reader = temp.withUnsafeFileSystemRepresentation({ wcOpen($0) }) else {
-            throw ConversionError(tr("Das neue Archiv konnte nicht geöffnet werden."))
+        // Release the reader before renaming the archive on a network share.
+        do {
+            guard let reader = temp.withUnsafeFileSystemRepresentation({ wcOpen($0) }) else {
+                throw ConversionError(tr("Das neue Archiv konnte nicht geöffnet werden."))
+            }
+            defer { wcClose(reader) }
+            try transfer(reader: reader)
         }
-        defer { wcClose(reader) }
-        try transfer(reader: reader)
+        try Task.checkCancellation()
+        for title in plan.titles where !title.hasContentFolder {
+            guard try !WiiTitle(folder: title.folder).hasContentFolder else {
+                throw ConversionError(tr("Titeldaten wurden geändert. Bitte neu einlesen."))
+            }
+        }
         try Task.checkCancellation()
         try output.publish(to: destination)
         published = true

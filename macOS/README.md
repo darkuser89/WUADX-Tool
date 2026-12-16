@@ -6,6 +6,22 @@ Die macOS-App bündelt entpackte Wii-U-Spiele mit passenden Updates und DLCs als
 
 Das Menü mit der Weltkugel wechselt zwischen Deutsch, Română und English. Die App speichert die Auswahl. **Automatisch** folgt der ersten unterstützten macOS-Sprache und verwendet sonst Englisch. Systemdialoge folgen den Systemeinstellungen. Die Ordnerkennzeichnungen `[Game]`, `[Update]` und `[DLC]` bleiben unverändert. Das separate Terminalwerkzeug verwendet weiterhin Deutsch.
 
+## Speichern auf einem NAS
+
+Ab Version 1.12 können Quelle und Ziel auf derselben SMB-Freigabe liegen, auch wenn sie das exklusive Umbenennen von macOS nicht unterstützt. Die App erkennt das beim Speichern automatisch. Das gilt für WUD und WUX sowie für das Erstellen und Entpacken von WUA-Dateien.
+
+Die App legt die temporäre Ausgabe im Zielordner an. Unterstützt die Freigabe kein exklusives Umbenennen, reserviert die App den freien Zielnamen kurz mit einer leeren Datei oder einem leeren Ordner und ersetzt diesen Eintrag durch das fertige Ergebnis. Auf solchen Freigaben sind Reservierung und Umbenennen getrennte Schritte. Verändere den reservierten Eintrag währenddessen nicht. Für die Freigabe sind Schreib- und Umbenennungsrechte erforderlich.
+
+### Optimierungen ab 1.13
+
+WudCompress erkennt Netzlaufwerke automatisch. Beim Einlesen kann die App bis zu vier Titelordner oder zwei WUA-Vorschauen gleichzeitig laden. Die Konvertierung arbeitet weiter Spiel für Spiel.
+
+Beim Packen liest die App kleine Quelldateien auf Netzlaufwerken voraus. Bis zu vier unabhängige Blöcke werden gleichzeitig komprimiert und in der ursprünglichen Reihenfolge geschrieben. Die App bündelt die Schreibzugriffe und prüft das Archiv weiterhin byteweise gegen die erneut gelesenen Originale.
+
+Beim Entpacken erhält jeder Titelordner schon beim Anlegen seinen endgültigen Namen. Auf Netzlaufwerken kann die App bis zu vier kleine Dateien gleichzeitig schreiben, zurücklesen und prüfen. Große Dateien verarbeitet sie abschnittsweise. Vor dem Abschließen oder Aufräumen wartet sie auf alle Schreibvorgänge.
+
+Für WUD und WUX fasst die App benachbarte Sektoren für größere Übertragungen zusammen. Dateiformat und Duplikatprüfung bleiben gleich.
+
 ## Originale nach der Prüfung
 
 Ab Version 1.11 gibt es über der Starttaste drei Möglichkeiten. Die Auswahl gilt für einen Durchlauf.
@@ -34,14 +50,18 @@ Alternativ baut und startet `./script/build_and_run.sh` die Release-App. Mit `--
 
 ## Spiel, Update und DLC zusammen als WUA speichern
 
-1. In der App **WUA erstellen** wählen. Einen gemeinsamen Ordner oder mehrere einzelne Titelordner hineinziehen oder über **⌘O** öffnen. Der Ordnername ist beliebig. Jeder Titel muss entpackt vorliegen und die Verzeichnisse `code`, `content` und `meta` enthalten. Verschlüsselte Installationspakete und Disc-Abbilder sind keine Eingaben für diesen Modus.
+1. In der App **WUA erstellen** wählen. Einen gemeinsamen Ordner oder mehrere einzelne Titelordner hineinziehen oder über **⌘O** öffnen. Der Ordnername ist beliebig. Entpackte Titel benötigen normalerweise die Verzeichnisse `code`, `content` und `meta`. Verschlüsselte Installationspakete und Disc-Abbilder sind keine Eingaben für diesen Modus.
 2. Die Liste zeigt pro Grundspiel das Spielicon, die Region, Titel-ID und zugeordneten Versionen. Mit **Details** die Quellpfade kontrollieren und über die Häkchen die gewünschten Spiele auswählen. Die Versionsangabe **DLC v0** bezeichnet einen vorhandenen DLC mit Version null.
 3. Zielordner außerhalb der Inhaltsverzeichnisse wählen und **WUA erstellen** anklicken. Die App erstellt jedes Archiv einzeln und liest es anschließend vollständig zurück. Vorhandene Dateien bleiben erhalten. Ein bereits belegter Ausgabename erhält einen Nummernzusatz.
 4. Die fertige WUA-Datei in Cemu öffnen oder ihren Ordner der Spieleliste hinzufügen. Das [WUA-Format von Cemu](https://cemu.info/changelog.html) unterstützt mehrere zusammengehörige Titel in einem Archiv.
 
 Das Spielicon stammt aus `meta/iconTex.tga` im Grundspiel. Fehlt es oder ist es unlesbar, nutzt die App das Icon des zugeordneten Updates. Andernfalls erscheint ein Controller-Symbol. Die Vorschau wird lokal geladen und ändert die Spieldaten nicht.
 
-Die App liest die ID und die hexadezimale Version aus `code/app.xml`. `meta/meta.xml` liefert Name und Region. Die Präfixe `00050000`, `0005000e` und `0005000c` stehen für Grundspiel, Update und DLC. Für die Zuordnung müssen die letzten acht Stellen übereinstimmen. Bekannte Regionsmasken dürfen einander nicht ausschließen. Bei mehreren Versionen pro Typ wird die höchste verwendet. Fehlende Grundspiele und übersprungene Versionen erscheinen als Hinweise. Spielstände sind keine Bestandteile des Archivs.
+**Lost Reavers Notice** kann ab Version 1.14 auch ohne `content` gepackt werden. Die Ausnahme gilt ausschließlich für die Titel-IDs `00050000101f0a00` (Japan), `0005000010204f00` (USA) und `0005000010204500` (Europa) aus `code/app.xml`. Fehlt der Ordner, legt die App ihn nur im WUA-Archiv leer an und prüft ihn dort. Beim Entpacken erscheint er als leerer Ordner. Ein vorhandener `content`-Ordner wird wie gewohnt vollständig eingepackt.
+
+Die App liest die ID und die hexadezimale Version aus `code/app.xml`. `meta/meta.xml` liefert Name und Region. Die Präfixe `00050000`, `0005000e` und `0005000c` stehen für Grundspiel, Update und DLC. Für die Zuordnung müssen die letzten acht Stellen übereinstimmen. Im Regelfall müssen bekannte Regionsmasken übereinstimmen oder sich überschneiden. Bei mehreren Versionen pro Typ wird die höchste verwendet. Fehlende Grundspiele und übersprungene Versionen erscheinen als Hinweise. Spielstände sind keine Bestandteile des Archivs.
+
+**Runbow (Japan)** bekommt ab Version 1.15 auch den DLC mit der abweichenden Regionsangabe EUR. Die App prüft dafür die japanische Spiel-ID `00050000101dd700` mit Produktcode `WUP-P-ARNJ` und die DLC-ID `0005000c101dd700` mit Produktcode `WUP-M-ARNJ`. Die Regionsangaben und alle Originaldateien bleiben im Archiv unverändert. **Details** zeigt die Region jedes Bestandteils an.
 
 Die interne Struktur folgt [Cemus Title Manager](https://github.com/cemu-project/Cemu/blob/fa7a265e0370d7d740917b1b5a23bae7978133c4/src/gui/wxgui/components/wxTitleManagerList.cpp#L489-L504). Jeder Titel bekommt ein eigenes Verzeichnis mit der 16-stelligen ID und dem Suffix `_v` gefolgt von der dezimalen Version. Die drei Verzeichnisse `code`, `content` und `meta` bleiben getrennt. Symbolische Links im Titel führen zum Abbruch, Finder-Metadaten werden übersprungen.
 

@@ -20,7 +20,7 @@ final class ArchiveStore {
     @ObservationIgnored var afterStop: (() -> Void)?
     @ObservationIgnored private var roots = [URL]()
     @ObservationIgnored private var scanTask: Task<WUACatalog, Error>?
-    @ObservationIgnored private var worker: Task<VerifiedJob<Int>, Error>?
+    @ObservationIgnored private var worker: Task<VerifiedJob<URL>, Error>?
     @ObservationIgnored private var operation = UUID()
 
     var busy: Bool { scanning || current != nil }
@@ -105,23 +105,23 @@ final class ArchiveStore {
                 current = plan.id
                 status = nil
                 failures[plan.id] = nil
-                let target = plan.output(in: directory)
-                let encoder = WUAEncoder(plan: plan, destination: target)
                 let task = Task.detached(priority: .userInitiated) { [self] in
-                    try SourceCleanupJob.run(.titles(plan.titles.map(\.folder)), action: action) {
-                        let bytes = try encoder.run { value in
+                    let target = plan.output(in: directory)
+                    let encoder = WUAEncoder(plan: plan, destination: target)
+                    return try SourceCleanupJob.run(.titles(plan.titles.map(\.folder)), action: action) {
+                        _ = try encoder.run { value in
                             Task { @MainActor in
                                 if self.current != nil && self.operation == id { self.status = value }
                             }
                         }
-                        return (bytes, target)
+                        return (target, target)
                     }
                 }
                 worker = task
                 do {
                     let result = try await task.value
                     cleanup.record(result.report)
-                    outputs[plan.id] = target
+                    outputs[plan.id] = result.value
                 } catch is CancellationError {
                     break
                 } catch { failures[plan.id] = error.localizedDescription }

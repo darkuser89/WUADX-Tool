@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 private final class TitleXML: NSObject, XMLParserDelegate {
@@ -10,15 +11,18 @@ private final class TitleXML: NSObject, XMLParserDelegate {
               let size = attributes.fileSize, size <= 2_097_152 else {
             throw ConversionError(tr("Ungültige Metadaten in %@.", url.lastPathComponent))
         }
-        let data = try Data(contentsOf: url)
+        return try parse(Data(contentsOf: url), name: url.lastPathComponent)
+    }
+
+    static func parse(_ data: Data, name: String) throws -> [String: String] {
         guard let xml = String(data: data, encoding: .utf8), !xml.contains("<!DOCTYPE") else {
-            throw ConversionError(tr("Nicht unterstütztes XML in %@.", url.lastPathComponent))
+            throw ConversionError(tr("Nicht unterstütztes XML in %@.", name))
         }
         let delegate = TitleXML()
         let parser = XMLParser(data: data)
         parser.shouldResolveExternalEntities = false
         parser.delegate = delegate
-        guard parser.parse() else { throw ConversionError(tr("Fehlerhaftes XML in %@.", url.lastPathComponent)) }
+        guard parser.parse() else { throw ConversionError(tr("Fehlerhaftes XML in %@.", name)) }
         return delegate.values
     }
 
@@ -33,11 +37,19 @@ private final class TitleXML: NSObject, XMLParserDelegate {
 struct WiiTitle: Sendable {
     enum Kind: String, Sendable { case game = "00050000", update = "0005000e", dlc = "0005000c" }
 
+    // Only the three regional Lost Reavers Notice applications may omit
+    // content. Match the complete ID from app.xml, never the folder name.
+    private static let noticesWithoutContent: Set<String> = [
+        "00050000101f0a00", "0005000010204f00", "0005000010204500"
+    ]
+
     let folder: URL
+    let hasContentFolder: Bool
     let titleID: String
     let kind: Kind
     let version: UInt16
     let region: UInt32
+    let productCode: String?
     let name: String
     var family: String { String(titleID.suffix(8)) }
     var archiveRoot: String { "\(titleID)_v\(version)" }
@@ -53,16 +65,24 @@ struct WiiTitle: Sendable {
         }
     }
 
+    // The Japanese Runbow DLC reports EUR in meta.xml. Check both full
+    // IDs and product codes without changing the metadata in the archive.
+    func acceptsRegion(of title: WiiTitle) -> Bool {
+        if region == 0 || title.region == 0 || (region & title.region) != 0 { return true }
+        return titleID == "00050000101dd700" && region == 1 && productCode == "WUP-P-ARNJ"
+            && title.titleID == "0005000c101dd700" && title.region == 4 && title.productCode == "WUP-M-ARNJ"
+    }
+
     init(folder: URL) throws {
         self.folder = folder
-        for dir in ["code", "content", "meta"] {
-            let info = try folder.appendingPathComponent(dir).resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        for dir in ["code", "meta"] {
+            let info = try folder.appendingPathComponent(dir, isDirectory: true).resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard info.isDirectory == true, info.isSymbolicLink != true else {
                 throw ConversionError(tr("Der Ordner „%@“ fehlt oder ist ein Link.", dir))
             }
         }
-        let app = try TitleXML.read(folder.appendingPathComponent("code/app.xml"))
-        let meta = try TitleXML.read(folder.appendingPathComponent("meta/meta.xml"))
+        let app = try TitleXML.read(folder.appendingPathComponent("code/app.xml", isDirectory: false))
+        let meta = try TitleXML.read(folder.appendingPathComponent("meta/meta.xml", isDirectory: false))
         // Updates often carry the base ID in meta.xml. Only app.xml identifies the executable title.
         guard let id = app["title_id"]?.lowercased(), id.utf8.count == 16, UInt64(id, radix: 16) != nil,
               let kind = Kind(rawValue: String(id.prefix(8))),
@@ -73,8 +93,22 @@ struct WiiTitle: Sendable {
            metadataID.suffix(8) != id.suffix(8) {
             throw ConversionError(tr("Die Titel-IDs in app.xml und meta.xml passen nicht zusammen."))
         }
+        let content = folder.appendingPathComponent("content", isDirectory: true)
+        var info = stat()
+        if lstat(content.path, &info) == 0 {
+            guard info.st_mode & S_IFMT == S_IFDIR else {
+                throw ConversionError(tr("Der Ordner „%@“ fehlt oder ist ein Link.", "content"))
+            }
+            hasContentFolder = true
+        } else {
+            let code = errno
+            guard code == ENOENT, Self.noticesWithoutContent.contains(id) else {
+                throw DiskFile.failure(content, code)
+            }
+            hasContentFolder = false
+        }
         if kind == .game {
-            let code = try FileManager.default.contentsOfDirectory(at: folder.appendingPathComponent("code"),
+            let code = try FileManager.default.contentsOfDirectory(at: folder.appendingPathComponent("code", isDirectory: true),
                                                                    includingPropertiesForKeys: [.isRegularFileKey])
             guard code.contains(where: { $0.pathExtension.lowercased() == "rpx" &&
                 (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }) else {
@@ -85,6 +119,7 @@ struct WiiTitle: Sendable {
         self.kind = kind
         self.version = version
         region = UInt32(meta["region"] ?? "", radix: 16) ?? 0
+        productCode = meta["product_code"]?.uppercased()
         let language = AppLanguage.current.resolved.rawValue
         let names = ["shortname_\(language)", "shortname_en", "shortname_de",
                      "longname_\(language)", "longname_en", "longname_de", "product_code"]
@@ -121,32 +156,53 @@ struct WUACatalog: Sendable {
     var titles = [WiiTitle]()
     var problems = [String]()
 
+    private enum Folder: Sendable {
+        case title(WiiTitle)
+        case children([URL])
+    }
+
+    private static func inspect(_ folder: URL) throws -> Folder {
+        let manager = FileManager.default
+        let app = folder.appendingPathComponent("code/app.xml", isDirectory: false)
+        if manager.fileExists(atPath: app.path) ||
+            manager.fileExists(atPath: folder.appendingPathComponent("meta/meta.xml", isDirectory: false).path) {
+            return .title(try WiiTitle(folder: folder))
+        }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        let children = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys),
+                                                       options: [.skipsHiddenFiles, .skipsPackageDescendants])
+        return .children(try children.filter {
+            let info = try $0.resourceValues(forKeys: keys)
+            return info.isDirectory == true && info.isSymbolicLink != true
+        })
+    }
+
     static func discover(_ roots: [URL]) throws -> Self {
         var result = Self()
         var stack = roots.map { $0.resolvingSymlinksInPath() }
         var visited = Set<String>()
-        let manager = FileManager.default
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-        while let folder = stack.popLast() {
+        var pending = [(URL, FileJob<Folder>)]()
+        defer { for (_, job) in pending { _ = try? job.wait() } }
+        // Overlap independent directory lookups. Keep the visited set and the
+        // catalogue on this worker, and consume results in submission order.
+        while !stack.isEmpty || !pending.isEmpty {
             try Task.checkCancellation()
-            guard folder.isFileURL, visited.insert(folder.standardizedFileURL.path).inserted else { continue }
+            while pending.count < 4, let folder = stack.popLast() {
+                guard folder.isFileURL, visited.insert(folder.standardizedFileURL.path).inserted else { continue }
+                pending.append((folder, FileJob { try inspect(folder) }))
+            }
+            guard !pending.isEmpty else { break }
+            let (folder, job) = pending.removeFirst()
             do {
-                let app = folder.appendingPathComponent("code/app.xml")
-                if manager.fileExists(atPath: app.path) ||
-                    manager.fileExists(atPath: folder.appendingPathComponent("meta/meta.xml").path) {
-                    result.titles.append(try WiiTitle(folder: folder))
-                    continue
-                }
-                let children = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys),
-                                                               options: [.skipsHiddenFiles, .skipsPackageDescendants])
-                for child in children {
-                    let info = try child.resourceValues(forKeys: keys)
-                    if info.isDirectory == true && info.isSymbolicLink != true { stack.append(child) }
+                switch try job.wait() {
+                case .title(let title): result.titles.append(title)
+                case .children(let children): stack.append(contentsOf: children)
                 }
             } catch {
                 result.problems.append("\(folder.lastPathComponent) – \(error.localizedDescription)")
             }
         }
+        try Task.checkCancellation()
         return result
     }
 
@@ -163,7 +219,7 @@ struct WUACatalog: Sendable {
                 notes.append(tr("Kein Grundspiel für %@ gefunden.", key.uppercased()))
                 continue
             }
-            let compatible = members.filter { $0.region == 0 || game.region == 0 || ($0.region & game.region) != 0 }
+            let compatible = members.filter { game.acceptsRegion(of: $0) }
             if compatible.count != members.count { notes.append(tr("%@ – abweichende Region übersprungen.", key)) }
             let plan = WUAPlan(game: game, update: compatible.first { $0.kind == .update },
                                dlc: compatible.first { $0.kind == .dlc })
@@ -182,17 +238,17 @@ struct WUACatalog: Sendable {
 enum RestoredTitleFolders {
     private static let labels: [WiiTitle.Kind: String] = [.game: "Game", .update: "Update", .dlc: "DLC"]
 
-    static func rename(in staging: URL, roots: [String], archive: URL) throws {
+    static func components(roots: [String], archive: URL, metadata: (String) throws -> Data?) throws -> [String: String] {
+        var result = [String: String]()
         var names = [String: String]()
         var counts = [String: Int]()
-        var items = [(folder: URL, id: String, kind: WiiTitle.Kind, version: String)]()
+        var items = [(root: String, id: String, kind: WiiTitle.Kind, version: String)]()
         // Prefer the base game's title over labels such as "Additional Content".
         for root in roots {
             try Task.checkCancellation()
             let id = String(root.prefix(16)).lowercased()
             guard let kind = WiiTitle.Kind(rawValue: String(id.prefix(8))) else { continue }
-            let folder = staging.appendingPathComponent(root, isDirectory: true)
-            items.append((folder, id, kind, String(root.dropFirst(17)).lowercased()))
+            items.append((root, id, kind, String(root.dropFirst(17)).lowercased()))
             counts[id, default: 0] += 1
         }
         for kind in [WiiTitle.Kind.game, .update, .dlc] {
@@ -200,7 +256,8 @@ enum RestoredTitleFolders {
                 try Task.checkCancellation()
                 let family = String(item.id.suffix(8))
                 guard names[family] == nil,
-                      let meta = try? TitleXML.read(item.folder.appendingPathComponent("meta/meta.xml")) else { continue }
+                      let bytes = try metadata(item.root),
+                      let meta = try? TitleXML.parse(bytes, name: "meta.xml") else { continue }
                 let preferred = ["longname_en", "longname_de", "shortname_en", "shortname_de"]
                 let other = meta.keys.filter { $0.hasPrefix("longname_") || $0.hasPrefix("shortname_") }.sorted()
                 for key in preferred + other {
@@ -221,9 +278,9 @@ enum RestoredTitleFolders {
             let title = names[String(item.id.suffix(8))] ?? fallback
             let version = counts[item.id, default: 0] > 1 ? " [\(item.version)]" : ""
             let component = "\(title)\(version) [\(label)] [\(item.id)]"
-            let destination = staging.appendingPathComponent(component, isDirectory: true)
-            try DiskFile.publish(item.folder, to: destination)
+            result[item.root] = component
         }
+        return result
     }
 
     static func clean(_ text: String) -> String? {

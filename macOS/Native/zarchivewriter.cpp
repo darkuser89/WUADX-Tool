@@ -2,6 +2,8 @@
 #include "zarchive/zarchivecommon.h"
 
 #include <string>
+#include <stdexcept>
+#include <dispatch/dispatch.h>
 #include <string_view>
 #include <queue>
 
@@ -21,6 +23,7 @@ ZArchiveWriter::ZArchiveWriter(CB_NewOutputFile cbNewOutputFile, CB_WriteOutputD
 
 ZArchiveWriter::~ZArchiveWriter()
 {
+	for (auto* context : m_contexts) ZSTD_freeCCtx(context);
 	free(m_mainShaCtx);
 }
 
@@ -134,28 +137,47 @@ uint64_t ZArchiveWriter::GetCurrentOutputOffset() const
 	return m_currentCompressedWriteIndex;
 }
 
-void ZArchiveWriter::StoreBlock(const uint8_t* uncompressedData)
+// Independent 64 KiB frames may be compressed concurrently. The writer
+// still serializes the bytes, index records and SHA-256 in original order.
+void ZArchiveWriter::StoreBlocks(const uint8_t* input, size_t count)
 {
-	// compress and store
-	uint64_t compressedWriteOffset = GetCurrentOutputOffset();
-	m_compressionBuffer.resize(ZSTD_compressBound(_ZARCHIVE::COMPRESSED_BLOCK_SIZE));
-	size_t outputSize = ZSTD_compress(m_compressionBuffer.data(), m_compressionBuffer.size(), uncompressedData, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, 6);
-	assert(outputSize >= 0);
-	if (outputSize >= _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
+	assert(count >= 1 && count <= kLanes);
+	constexpr size_t block = _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
+	const size_t stride = ZSTD_compressBound(block);
+	m_compressionBuffer.resize(stride * kLanes);
+	for (size_t i = 0; i < count; ++i)
 	{
-		// store block uncompressed if it is equal or larger than the input after compression
-		outputSize = _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
-		OutputData(uncompressedData, _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
+		if (!m_contexts[i]) m_contexts[i] = ZSTD_createCCtx();
+		if (!m_contexts[i]) throw std::bad_alloc();
 	}
-	else
+	struct Batch {
+		const uint8_t* input;
+		uint8_t* output;
+		size_t stride;
+		ZSTD_CCtx** contexts;
+		size_t lengths[kLanes];
+	} batch{input, m_compressionBuffer.data(), stride, m_contexts, {}};
+
+	auto compress = [](void* opaque, size_t i) {
+		auto& work = *static_cast<Batch*>(opaque);
+		work.lengths[i] = ZSTD_compressCCtx(work.contexts[i], work.output + i * work.stride,
+			work.stride, work.input + i * block, block, 6);
+	};
+	if (count == 1) compress(&batch, 0);
+	else dispatch_apply_f(count, DISPATCH_APPLY_AUTO, &batch, compress);
+
+	for (size_t i = 0; i < count; ++i)
 	{
-		OutputData(m_compressionBuffer.data(), outputSize);
+		const auto size = batch.lengths[i];
+		if (ZSTD_isError(size)) throw std::runtime_error(ZSTD_getErrorName(size));
+		const uint64_t offset = GetCurrentOutputOffset();
+		const size_t stored = std::min(size, block);
+		OutputData(size < block ? batch.output + i * stride : input + i * block, stored);
+		const auto index = m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD;
+		if (index == 0) m_compressionOffsetRecord.emplace_back().baseOffset = offset;
+		m_compressionOffsetRecord.back().size[index] = static_cast<uint16_t>(stored - 1);
+		++m_numWrittenOffsetRecords;
 	}
-	// add offset translation record
-	if ((m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD) == 0)
-		m_compressionOffsetRecord.emplace_back().baseOffset = compressedWriteOffset;
-	m_compressionOffsetRecord.back().size[m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD] = (uint16_t)outputSize - 1;
-	m_numWrittenOffsetRecords++;
 }
 
 void ZArchiveWriter::AppendData(const void* data, size_t size)
@@ -170,9 +192,10 @@ void ZArchiveWriter::AppendData(const void* data, size_t size)
 		if (bytesToCopy == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
 		{
 			// if incoming data is block-aligned we can store it directly without memcpy to temporary buffer
-			StoreBlock(input);
-			input += bytesToCopy;
-			size -= bytesToCopy;
+			const size_t blocks = std::min(kLanes, size / bytesToCopy);
+			StoreBlocks(input, blocks);
+			input += blocks * bytesToCopy;
+			size -= blocks * bytesToCopy;
 			continue;
 		}
 		m_currentWriteBuffer.insert(m_currentWriteBuffer.end(), input, input + bytesToCopy);
@@ -180,7 +203,7 @@ void ZArchiveWriter::AppendData(const void* data, size_t size)
 		size -= bytesToCopy;
 		if (m_currentWriteBuffer.size() == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
 		{
-			StoreBlock(m_currentWriteBuffer.data());
+			StoreBlocks(m_currentWriteBuffer.data(), 1);
 			m_currentWriteBuffer.clear();
 		}
 	}
