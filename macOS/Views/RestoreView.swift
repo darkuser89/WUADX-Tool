@@ -56,20 +56,30 @@ struct RestoreView: View {
                 }
             }
             CleanupControl(cleanup: store.cleanup, mode: .restore, canStart: !store.busy && !store.pending.isEmpty)
+            BatchView(batch: store.batch, stopping: store.stopping, preparing: store.scanning,
+                      retryCount: store.busy ? 0 : store.pending.filter { store.failures[$0.id] != nil }.count) {
+                store.start(onlyFailed: true)
+            }
             if store.busy {
                 HStack {
-                    VStack(spacing: 5) {
-                        HStack {
-                            Text(store.stopping ? tr("Abbrechen …") : (store.scanning ? tr("Archive einlesen …") :
-                                (store.status?.phase ?? tr("Entpacken vorbereiten …"))))
-                            Spacer()
-                            if let status = store.status {
-                                Text(status.fraction.formatted(.percent.precision(.fractionLength(1)))).monospacedDigit()
+                    if let retry = store.cleanup.retry {
+                        NASRetryView(wait: retry)
+                    } else if let progress = store.cleanup.progress {
+                        CleanupProgressView(progress: progress)
+                    } else {
+                        VStack(spacing: 5) {
+                            HStack {
+                                Text(store.scanning ? tr("Archive einlesen …") :
+                                    (store.status?.phase ?? tr("Entpacken vorbereiten …")))
+                                Spacer()
+                                if let status = store.status {
+                                    Text(status.fraction.formatted(.percent.precision(.fractionLength(1)))).monospacedDigit()
+                                }
                             }
+                            ProgressView(value: store.status?.fraction ?? 0)
                         }
-                        ProgressView(value: store.status?.fraction ?? 0)
                     }
-                    Button(tr("Abbrechen")) { store.cancel() }.keyboardShortcut(.cancelAction).disabled(store.stopping)
+                    QueueStopControl(stopping: store.stopping, scanning: store.scanning) { store.cancel() }
                 }
             } else if !store.entries.isEmpty {
                 HStack {
@@ -96,7 +106,7 @@ struct RestoreView: View {
 
     private func row(_ entry: RestoreStore.Entry) -> some View {
         HStack(spacing: 12) {
-            GameIcon(artwork: .embedded(entry.icon), size: 52) {
+            GameIcon(artwork: entry.icon == nil ? .archive(entry.source) : .embedded(entry.icon), size: 52) {
                 Image(systemName: "archivebox").font(.title).foregroundStyle(.secondary)
             }.accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {

@@ -2,6 +2,29 @@ import CryptoKit
 import Darwin
 import Foundation
 
+// The native reader reports both format failures and I/O failures via
+// null/false. Preserve an actual system error without reusing stale errno.
+enum ArchiveInput {
+    static func open(_ url: URL) throws -> OpaquePointer? {
+        try url.withUnsafeFileSystemRepresentation { path in
+            errno = 0
+            let reader = wcOpen(path)
+            let code = errno
+            if reader == nil && code != 0 { throw DiskFile.failure(url, code) }
+            return reader
+        }
+    }
+
+    static func read(_ reader: OpaquePointer, from url: URL, at offset: Int,
+                     into buffer: UnsafeMutableRawPointer?, count: Int) throws -> Bool {
+        errno = 0
+        let ok = wcRead(reader, UInt64(offset), buffer, count)
+        let code = errno
+        if !ok && code != 0 { throw DiskFile.failure(url, code) }
+        return ok
+    }
+}
+
 /// One ZArchive handle belongs to a single synchronous operation.
 private final class WUAReader {
     struct Node {
@@ -10,9 +33,11 @@ private final class WUAReader {
         let length: Int    // -1 for a directory
     }
     let raw: OpaquePointer
+    let source: URL
 
     init(_ url: URL) throws {
-        guard let raw = url.withUnsafeFileSystemRepresentation({ wcOpen($0) }) else {
+        source = url
+        guard let raw = try ArchiveInput.open(url) else {
             throw ConversionError(tr("Ungültiges oder beschädigtes WUA-Archiv."))
         }
         self.raw = raw
@@ -52,7 +77,7 @@ private final class WUAReader {
         for name in ["meta", file] {
             var found: Node?
             for index in 0..<wcCount(raw, node.handle) {
-                try Task.checkCancellation()
+                try WorkControl.checkpoint()
                 let item = try child(node.handle, index)
                 if item.name.lowercased() == name { found = item; break }
             }
@@ -61,7 +86,9 @@ private final class WUAReader {
         }
         guard sizes.contains(node.length), wcSelect(raw, node.handle) else { return nil }
         var data = Data(count: node.length)
-        guard data.withUnsafeMutableBytes({ wcRead(raw, 0, $0.baseAddress, $0.count) }) else { return nil }
+        guard try data.withUnsafeMutableBytes({ bytes in
+            try ArchiveInput.read(raw, from: source, at: 0, into: bytes.baseAddress, count: bytes.count)
+        }) else { return nil }
         return data
     }
 }
@@ -70,6 +97,7 @@ struct WUAExtractor: Sendable {
     struct Status: Sendable {
         let phase: String
         let fraction: Double
+        var bytes = 0
     }
 
     let source: URL
@@ -104,7 +132,7 @@ struct WUAExtractor: Sendable {
         var offset = 0
         var next = 0
         while offset < length - 48 {
-            try Task.checkCancellation()
+            try WorkControl.checkpoint()
             let size = min(buffer.count, length - 48 - offset)
             try buffer.withUnsafeMutableBytes { bytes in
                 let part = UnsafeMutableRawBufferPointer(rebasing: bytes[..<size])
@@ -113,7 +141,7 @@ struct WUAExtractor: Sendable {
             }
             offset += size
             if offset >= next {
-                progress(Status(phase: tr("Archiv prüfen"), fraction: 0.25 * Double(offset) / Double(length)))
+                progress(Status(phase: tr("Archiv prüfen"), fraction: 0.25 * Double(offset) / Double(length), bytes: offset))
                 next = offset + length / 250
             }
         }
@@ -128,14 +156,14 @@ struct WUAExtractor: Sendable {
     }
 
     func run(progress: (Status) -> Void = { _ in }) throws -> URL {
-        try Task.checkCancellation()
+        try WorkControl.checkpoint()
         let manager = FileManager.default
         let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey]
         let original = try source.resourceValues(forKeys: keys)
         let file = try DiskFile(source)
         progress(Status(phase: tr("Archiv prüfen"), fraction: 0))
         try verifyArchive(file, progress: progress)
-        try Task.checkCancellation()
+        try WorkControl.checkpoint()
         let reader = try WUAReader(source)
         let titles = try reader.titles()
         // Choose names from the checked archive before creating any files.
@@ -147,7 +175,7 @@ struct WUAExtractor: Sendable {
         let staging = directory.appendingPathComponent(".\(UUID().uuidString).part", isDirectory: true)
         var total = 0
         func walk(_ node: WUAReader.Node, _ parent: URL, _ depth: Int, write: Bool) throws {
-            try Task.checkCancellation()
+            try WorkControl.checkpoint()
             guard depth <= 128 else { throw ConversionError(tr("Zu viele verschachtelte Unterordner.")) }
             let component = depth == 0 ? (names[node.name] ?? node.name) : node.name
             let url = parent.appendingPathComponent(component, isDirectory: node.length < 0)
@@ -167,12 +195,13 @@ struct WUAExtractor: Sendable {
         var buffer = Data(count: chunk)
         var check = Data(count: chunk)
         var pending = [FileJob<Int>]()
+        var window = AdaptiveWindow()
         var done = 0
         var next = 0
         func report(_ size: Int) {
             done += size
             if done >= next {
-                progress(Status(phase: tr("Entpacken und prüfen"), fraction: 0.25 + 0.75 * Double(done) / Double(total)))
+                progress(Status(phase: tr("Entpacken und prüfen"), fraction: 0.25 + 0.75 * Double(done) / Double(total), bytes: done))
                 next = done + max(524288, total / 750)
             }
         }
@@ -181,7 +210,7 @@ struct WUAExtractor: Sendable {
             func read(_ bytes: inout Data, at offset: Int, size: Int) throws {
                 guard size > 0 else { return }
                 try bytes.withUnsafeMutableBytes { part in
-                    guard wcRead(reader.raw, UInt64(offset), part.baseAddress, size) else {
+                    guard try ArchiveInput.read(reader.raw, from: source, at: offset, into: part.baseAddress, count: size) else {
                         throw ConversionError(tr("Fehler beim Entpacken von „%@“.", node.name))
                     }
                 }
@@ -189,8 +218,11 @@ struct WUAExtractor: Sendable {
             if network && node.length <= chunk {
                 // Only the archive worker accesses wcRead. Independent writers
                 // can overlap the network round trips for open, verify and sync.
-                if pending.count == 4 { report(try pending.removeFirst().wait()) }
-                try Task.checkCancellation()
+                while pending.count >= window.limit {
+                    report(try pending.removeFirst().wait())
+                    window.completed()
+                }
+                try WorkControl.checkpoint()
                 var data = Data(count: node.length)
                 try read(&data, at: 0, size: node.length)
                 pending.append(FileJob { [data] in
@@ -205,7 +237,7 @@ struct WUAExtractor: Sendable {
             let output = try DiskFile(url, create: true)
             var offset = 0
             while offset < node.length {
-                try Task.checkCancellation()
+                try WorkControl.checkpoint()
                 let size = min(chunk, node.length - offset)
                 try read(&buffer, at: offset, size: size)
                 try Self.writeChecked(buffer, size: size, to: output, at: offset, check: &check)
@@ -228,7 +260,7 @@ struct WUAExtractor: Sendable {
         defer { for job in pending { _ = try? job.wait() } }
         for title in titles { try walk(title, staging, 0, write: true) }
         while !pending.isEmpty { report(try pending.removeFirst().wait()) }
-        try Task.checkCancellation()
+        try WorkControl.checkpoint()
         let latest = try URL(fileURLWithPath: source.path).resourceValues(forKeys: keys)
         guard original.fileSize == latest.fileSize, original.contentModificationDate == latest.contentModificationDate,
               original.fileResourceIdentifier?.isEqual(latest.fileResourceIdentifier) != false else {
@@ -239,7 +271,7 @@ struct WUAExtractor: Sendable {
         while name.utf8.count > 240 { name.removeLast() }
         var index = 1
         while true {
-            try Task.checkCancellation()
+            try WorkControl.checkpoint()
             let suffix = index == 1 ? "" : " \(index)"
             let output = directory.appendingPathComponent(name + suffix, isDirectory: true)
             if manager.fileExists(atPath: output.path) { index += 1; continue }

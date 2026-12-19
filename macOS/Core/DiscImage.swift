@@ -23,7 +23,7 @@ enum WUX {
     }
 }
 
-struct ImageInfo: Sendable, Equatable {
+struct ImageInfo: Codable, Sendable, Equatable {
     let compressed: Bool
     let diskBytes: Int
     let originalBytes: Int

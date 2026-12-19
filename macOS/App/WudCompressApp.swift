@@ -33,20 +33,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let archives = ArchiveStore()
     let restore = RestoreStore()
 
+    override init() {
+        super.init()
+        let root = URL.applicationSupportDirectory.appendingPathComponent("WudCompress/Queues", isDirectory: true)
+        store.attach(root.appendingPathComponent("disc.json", isDirectory: false))
+        archives.attach(root.appendingPathComponent("pack.json", isDirectory: false))
+        restore.attach(root.appendingPathComponent("restore.json", isDirectory: false))
+        if !archives.pending.isEmpty { archives.mode = .pack }
+        else if !restore.pending.isEmpty { archives.mode = .restore }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store.batch.flush()
+        archives.batch.flush()
+        restore.batch.flush()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if restore.busy {
             restore.afterStop = { NSApp.reply(toApplicationShouldTerminate: true) }
-            restore.cancel()
+            restore.cancel(immediately: true)
             return .terminateLater
         }
         if archives.busy {
             archives.afterStop = { NSApp.reply(toApplicationShouldTerminate: true) }
-            archives.cancel()
+            archives.cancel(immediately: true)
             return .terminateLater
         }
         guard store.busy else { return .terminateNow }
         store.afterStop = { NSApp.reply(toApplicationShouldTerminate: true) }
-        store.cancel()
+        store.cancel(immediately: true)
         return .terminateLater
     }
 }

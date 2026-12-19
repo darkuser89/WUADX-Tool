@@ -3,7 +3,11 @@ import Foundation
 
 struct ConversionError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let io: (url: URL, code: Int32)?
+    init(_ message: String, io: (URL, Int32)? = nil) {
+        self.message = message
+        self.io = io
+    }
     var errorDescription: String? { message }
 }
 
@@ -27,7 +31,7 @@ final class DiskFile {
     static func failure(_ url: URL, _ code: Int32) -> ConversionError {
         let detail = code == EEXIST ? tr("Die Zieldatei existiert bereits.") :
             NSError(domain: NSPOSIXErrorDomain, code: Int(code)).localizedDescription
-        return ConversionError("„\(url.lastPathComponent)“ – \(detail)")
+        return ConversionError("„\(url.lastPathComponent)“ – \(detail)", io: (url, code))
     }
 
     func length() throws -> Int {
@@ -75,6 +79,13 @@ final class DiskFile {
     }
 
     static func publish(_ url: URL, to destination: URL) throws {
+        // The NAS can acknowledge a rename late. Never replay an ambiguous
+        // publication, particularly when extraction auto-numbers directories.
+        do { try publishOnce(url, to: destination) }
+        catch let failure as ConversionError { throw ConversionError(failure.message) }
+    }
+
+    private static func publishOnce(_ url: URL, to destination: URL) throws {
         let error = url.withUnsafeFileSystemRepresentation { source in
             destination.withUnsafeFileSystemRepresentation { target -> Int32 in
                 guard let source, let target else { return EINVAL }

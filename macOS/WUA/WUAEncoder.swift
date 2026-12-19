@@ -23,7 +23,7 @@ struct WUAEncoder {
         var members = [Member]()
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
         func collect(_ folder: URL, _ prefix: String) throws {
-            try Task.checkCancellation()
+            try WorkControl.checkpoint()
             members.append(Member(url: folder, path: prefix, length: nil))
             let children = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
             for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
@@ -96,9 +96,10 @@ struct WUAEncoder {
             var pending = [Int: FileJob<Data>]()
             defer { for job in pending.values { _ = try? job.wait() } }
             var upcoming = 0
+            var window = AdaptiveWindow()
             for (index, member) in members.enumerated() {
-                try Task.checkCancellation()
-                while prefetch && upcoming < members.count && upcoming < index + 4 {
+                try WorkControl.checkpoint()
+                while prefetch && upcoming < members.count && upcoming < index + window.limit {
                     let key = upcoming
                     upcoming += 1
                     let item = members[key]
@@ -111,7 +112,7 @@ struct WUAEncoder {
                         return bytes
                     }
                 }
-                try Task.checkCancellation()
+                try WorkControl.checkpoint()
                 if let reader {
                     guard wcLookup(reader, member.path, member.length == nil, UInt64(member.length ?? 0)) else {
                         throw ConversionError(tr("Eintrag fehlt oder hat eine falsche Größe: %@", member.path))
@@ -121,16 +122,17 @@ struct WUAEncoder {
                 }
                 guard let size = member.length else { continue }
                 let loaded = try pending.removeValue(forKey: index)?.wait()
+                if loaded != nil { window.completed() }
                 let source = loaded == nil ? try DiskFile(member.url) : nil
                 if let source, try source.length() != size { throw ConversionError(tr("Größe geändert: %@", member.path)) }
                 var offset = 0
                 while offset < size {
-                    try Task.checkCancellation()
+                    try WorkControl.checkpoint()
                     let length = min(size - offset, block.count)
                     func transferBytes(_ slice: UnsafeRawBufferPointer) throws {
                         if let reader {
                             try check.withUnsafeMutableBytes { other in
-                                guard wcRead(reader, UInt64(offset), other.baseAddress, length),
+                                guard try ArchiveInput.read(reader, from: temp, at: offset, into: other.baseAddress, count: length),
                                       memcmp(other.baseAddress!, slice.baseAddress!, length) == 0 else {
                                     throw ConversionError(tr("Prüfung fehlgeschlagen: %@", member.path))
                                 }
@@ -158,25 +160,25 @@ struct WUAEncoder {
         }
 
         try transfer(reader: nil)
-        try Task.checkCancellation()
+        try WorkControl.checkpoint()
         guard wcFinish(writer) else { throw writeIssue() }
         let length = try output.length()
         try output.finish()
         // Release the reader before renaming the archive on a network share.
         do {
-            guard let reader = temp.withUnsafeFileSystemRepresentation({ wcOpen($0) }) else {
+            guard let reader = try ArchiveInput.open(temp) else {
                 throw ConversionError(tr("Das neue Archiv konnte nicht geöffnet werden."))
             }
             defer { wcClose(reader) }
             try transfer(reader: reader)
         }
-        try Task.checkCancellation()
+        try WorkControl.checkpoint()
         for title in plan.titles where !title.hasContentFolder {
             guard try !WiiTitle(folder: title.folder).hasContentFolder else {
                 throw ConversionError(tr("Titeldaten wurden geändert. Bitte neu einlesen."))
             }
         }
-        try Task.checkCancellation()
+        try WorkControl.checkpoint()
         try output.publish(to: destination)
         published = true
         return length

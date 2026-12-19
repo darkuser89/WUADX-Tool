@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import XCTest
+import os
 
 final class WUATests: XCTestCase {
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -433,6 +434,122 @@ final class WUATests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: extra), Data([42]))
     }
 
+    func testNetworkDeletionProgressForEntireGroup() throws {
+        let game = try title("game", .game)
+        let dlc = try title("dlc", .dlc)
+        let out = root.appendingPathComponent("out.wua")
+        for i in 0..<257 {
+            try Data([0]).write(to: game.appendingPathComponent("content/part/Spiel #\(i) %.bin"))
+        }
+        let folders = [game, dlc]
+        let count = folders.reduce(0) { $0 + 1 + FileManager.default.enumerator(atPath: $1.path)!.allObjects.count }
+        var events = [CleanupProgress]()
+        let result = try SourceCleanupJob.run(.titles(folders), action: .delete(Set(folders)),
+                                              isRemote: { _ in true }, progress: { events.append($0) }) {
+            XCTAssertTrue(events.isEmpty)
+            try Data([42]).write(to: out)
+            return (0, out)
+        }
+        XCTAssertEqual(result.report.deleted, 2)
+        XCTAssertTrue(result.report.warnings.isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["out.wua"])
+        XCTAssertEqual(try Data(contentsOf: out), Data([42]))
+        XCTAssertEqual(events.first?.phase, .checking)
+        XCTAssertEqual(events.last?.phase, .deleting)
+        for phase in [CleanupProgress.Phase.checking, .deleting] {
+            let updates = events.filter { $0.phase == phase }
+            XCTAssertTrue(updates.allSatisfy { $0.total == count })
+            XCTAssertEqual(updates.first?.completed, 0)
+            XCTAssertTrue(updates.contains { $0.completed == 1 })
+            XCTAssertEqual(updates.last?.completed, count)
+            XCTAssertEqual(updates.last?.fraction, 1)
+            XCTAssertTrue(zip(updates, updates.dropFirst()).allSatisfy { $0.completed < $1.completed })
+        }
+    }
+
+    func testCancelledSourceCheckLeavesAllOriginals() async throws {
+        let game = try title("game", .game)
+        let dlc = try title("dlc", .dlc)
+        let out = root.appendingPathComponent("verified.wua")
+        let job = Task.detached {
+            try SourceCleanupJob.run(.titles([game, dlc]), action: .delete([game, dlc]),
+                                     isRemote: { _ in true }, progress: { event in
+                XCTAssertEqual(event.phase, .checking)
+                if event.completed == 1 { withUnsafeCurrentTask { $0?.cancel() } }
+            }) {
+                try Data([1]).write(to: out)
+                return (0, out)
+            }
+        }
+        let result = try await job.value
+        XCTAssertEqual(result.report.deleted, 0)
+        XCTAssertEqual(result.report.warnings.count, 2)
+        XCTAssertEqual(try Data(contentsOf: out), Data([1]))
+        XCTAssertEqual(try WUACatalog.discover([root]).titles.count, 2)
+    }
+
+    func testTrashProgressCountsOnlySelectedRoots() throws {
+        let game = try title("game", .game)
+        let dlc = try title("dlc", .dlc)
+        let out = root.appendingPathComponent("verified.wua")
+        var updates = [CleanupProgress]()
+        let result = try SourceCleanupJob.run(.titles([game, dlc]), action: .trash({ _ in }),
+                                              progress: { updates.append($0) }) {
+            try Data([1]).write(to: out)
+            return (0, out)
+        }
+        XCTAssertEqual(result.report.moved, 2)
+        let trash = updates.filter { $0.phase == .trash }
+        XCTAssertEqual(trash.map(\.completed), [0, 1, 2])
+        XCTAssertTrue(trash.allSatisfy { $0.total == 2 })
+        XCTAssertFalse(updates.contains { $0.phase == .deleting })
+    }
+
+    func testCancellationDrainsOnlySubmittedNetworkDeletes() async throws {
+        let game = root.appendingPathComponent("game")
+        let folder = game.appendingPathComponent("content")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for i in 0..<64 { try Data([42]).write(to: folder.appendingPathComponent("file-\(i)")) }
+        let out = root.appendingPathComponent("verified.wua")
+        let job = Task.detached {
+            let result = try SourceCleanupJob.run(.titles([game]), action: .delete([game]),
+                                                  isRemote: { _ in true }, progress: { event in
+                if event.phase == .deleting && event.completed == 1 {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }) {
+                try Data([1]).write(to: out)
+                return (0, out)
+            }
+            let completed = 64 - (try FileManager.default.contentsOfDirectory(atPath: folder.path)).count
+            return (result.report, completed)
+        }
+        let (report, completed) = try await job.value
+        XCTAssertTrue((1...4).contains(completed))
+        XCTAssertEqual(report.deleted, 0)
+        XCTAssertEqual(report.warnings.count, 1)
+        XCTAssertEqual(try Data(contentsOf: out), Data([1]))
+    }
+
+    func testNetworkDeletionRechecksFileAfterPreflight() throws {
+        let game = try title("game", .game)
+        let victim = game.appendingPathComponent("content/part/data.bin")
+        let output = root.appendingPathComponent("verified.wua")
+        let result = try SourceCleanupJob.run(.titles([game]), action: .delete([game]),
+                                              isRemote: { _ in true }, progress: { event in
+            if event.phase == .deleting && event.completed == 0 {
+                do { try Data([2]).write(to: victim) } catch { XCTFail(error.localizedDescription) }
+            }
+        }) {
+            try Data([1]).write(to: output)
+            return (0, output)
+        }
+        XCTAssertEqual(result.report.deleted, 0)
+        XCTAssertEqual(result.report.warnings.count, 1)
+        XCTAssertEqual(try Data(contentsOf: victim), Data([2]))
+        XCTAssertEqual(try Data(contentsOf: output), Data([1]))
+    }
+
     func testNetworkArchiveRoundTripMatchesSerialOutput() throws {
         let game = try title("game", .game)
         let content = game.appendingPathComponent("content")
@@ -530,5 +647,446 @@ final class WUATests: XCTestCase {
         let second = plan.output(in: root)
         XCTAssertThrowsError(try WUAEncoder(plan: plan, destination: second).run())
         XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+    }
+}
+
+extension WUATests {
+    // All files live in the per-test temporary directory. Replace only mount
+    // detection and the clock. The encoder, verification and cleanup are real.
+    private var simulatedNAS: NASRetry {
+        let volume = NASRetry.Mount(path: root.path, device: 42, remote: true)
+        return NASRetry(mounts: { [volume] }, pause: {})
+    }
+
+    func testNASReconnectReopensAndVerifiesGame() async throws {
+        let game = try title("game", .game)
+        let script = game.appendingPathComponent("content/part/introduction.spt")
+        try Data([1, 2, 3]).write(to: script)
+        let plan = try XCTUnwrap(WUACatalog.discover([root]).grouped().plans.first)
+        let archive = plan.output(in: root)
+        var calls = 0
+        let result = try await SourceCleanupJob.runWithRetry(
+            .titles([game]), destination: archive, action: .delete([game]), retry: simulatedNAS,
+            waiting: { wait in
+                if let wait {
+                    XCTAssertEqual(wait.attempt, 1)
+                    XCTAssertEqual(wait.delay, 5)
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: script.path))
+                }
+            }
+        ) {
+            calls += 1
+            if calls == 1 { throw DiskFile.failure(script, EIO) }
+            let bytes = try WUAEncoder(plan: plan, destination: archive).run()
+            return (bytes, archive)
+        }
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(result.report.deleted, 1)
+        XCTAssertTrue(result.report.warnings.isEmpty)
+        XCTAssertEqual(try WUAExtractor.preview(archive).titles.count, 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [archive.lastPathComponent])
+    }
+
+    func testNASRetriesAreBoundedForWrappedSMBError() async throws {
+        let file = root.appendingPathComponent(".temporary.part")
+        let stream = AsyncStream<Int>.makeStream()
+        var calls = 0
+        do {
+            try await simulatedNAS.run(locations: [root], waiting: { wait in
+                if let wait, wait.seconds == wait.delay { stream.continuation.yield(wait.delay) }
+            }) { () throws -> Void in
+                calls += 1
+                throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError, userInfo: [
+                    NSFilePathErrorKey: file.path,
+                    NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNRESET))
+                ])
+            }
+            XCTFail("Expected failure after the last attempt")
+        } catch { XCTAssertEqual((error as NSError).code, NSFileWriteUnknownError) }
+        stream.continuation.finish()
+        var delays = [Int]()
+        for await delay in stream.stream { delays.append(delay) }
+        XCTAssertEqual(delays, [5, 15, 30])
+        XCTAssertEqual(calls, 4)
+    }
+
+    func testNoRetryForPermanentOrLocalErrors() async throws {
+        let local = root.deletingLastPathComponent().appendingPathComponent("local.wud")
+        let errors = [DiskFile.failure(root, EACCES), DiskFile.failure(root, ENOSPC),
+                      DiskFile.failure(root, EEXIST), DiskFile.failure(root, ENOENT),
+                      DiskFile.failure(local, EIO), ConversionError("SHA-256")]
+        for issue in errors {
+            var calls = 0
+            do {
+                try await simulatedNAS.run(locations: [root, local], waiting: { _ in XCTFail("Unexpected wait") }) {
+                    () throws -> Void in
+                    calls += 1
+                    throw issue
+                }
+                XCTFail("Expected failure")
+            } catch { XCTAssertEqual(error.localizedDescription, issue.message) }
+            XCTAssertEqual(calls, 1)
+        }
+    }
+
+    func testRetryRefusesReplacedNetworkMount() async throws {
+        let path = root.path
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        let retry = NASRetry(mounts: {
+            let device: Int32 = changed.withLock { $0 ? 2 : 1 }
+            return [NASRetry.Mount(path: path, device: device, remote: true)]
+        }, pause: {})
+        var calls = 0
+        do {
+            try await retry.run(locations: [root], waiting: { _ in }) { () throws -> Void in
+                calls += 1
+                changed.withLock { $0 = true }
+                throw DiskFile.failure(root, EIO)
+            }
+            XCTFail("Expected failure for replaced mount")
+        } catch { XCTAssertEqual((error as? ConversionError)?.io?.code, EIO) }
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testLocalMountIsNotRetried() async throws {
+        let mounts = NASRetry.Mount.current()
+        XCTAssertTrue(mounts.contains { !$0.remote && $0.contains(root) })
+        let retry = NASRetry(pause: {})
+        var calls = 0
+        do {
+            try await retry.run(locations: [root], waiting: { _ in XCTFail("Unexpected NAS wait") }) {
+                () throws -> Void in
+                calls += 1
+                throw DiskFile.failure(root, EIO)
+            }
+            XCTFail("Expected local failure")
+        } catch { XCTAssertEqual((error as? ConversionError)?.io?.code, EIO) }
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testCancelNASWaitPreservesSource() async throws {
+        let input = root.appendingPathComponent("input.wua")
+        try Data([42]).write(to: input)
+        var retry = simulatedNAS
+        retry.pause = { withUnsafeCurrentTask { $0?.cancel() } }
+        let job = Task.detached { [retry] in
+            var calls = 0
+            do {
+                _ = try await SourceCleanupJob.runWithRetry(
+                    .file(input), destination: input.deletingLastPathComponent(), action: .delete([input]),
+                    retry: retry, waiting: { _ in }
+                ) { () throws -> (Int, URL) in
+                    calls += 1
+                    throw DiskFile.failure(input, ETIMEDOUT)
+                }
+                XCTFail("Expected cancellation")
+            } catch is CancellationError {}
+            return calls
+        }
+        let calls = try await job.value
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(try Data(contentsOf: input), Data([42]))
+    }
+
+    func testChangedOriginalDuringRetryIsNeverDeleted() async throws {
+        let input = root.appendingPathComponent("original.wud")
+        let output = root.appendingPathComponent("verified.wux")
+        try Data([0]).write(to: input)
+        var calls = 0
+        let result = try await SourceCleanupJob.runWithRetry(
+            .file(input), destination: output, action: .delete([input]), retry: simulatedNAS,
+            waiting: { _ in }
+        ) {
+            calls += 1
+            if calls == 1 {
+                try Data([1, 2]).write(to: input)
+                throw DiskFile.failure(output, ESTALE)
+            }
+            try Data([1]).write(to: output)
+            return (0, output)
+        }
+        XCTAssertEqual(result.report.deleted, 0)
+        XCTAssertEqual(result.report.warnings.count, 1)
+        XCTAssertEqual(try Data(contentsOf: input), Data([1, 2]))
+    }
+
+    func testCleanupIOFailureDoesNotRepeatConversion() async throws {
+        let input = root.appendingPathComponent("original.wud")
+        let output = root.appendingPathComponent("verified.wux")
+        try Data([42]).write(to: input)
+        var calls = 0
+        let result = try await SourceCleanupJob.runWithRetry(
+            .file(input), destination: output, action: .trash({ throw DiskFile.failure($0, EIO) }),
+            retry: simulatedNAS, waiting: { _ in XCTFail("Unexpected retry") }
+        ) {
+            calls += 1
+            try Data([1]).write(to: output)
+            return (0, output)
+        }
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(result.report.warnings.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: input.path))
+    }
+}
+
+extension WUATests {
+    @MainActor private func awaitIdle(_ busy: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        while busy() {
+            guard ContinuousClock.now < deadline else { throw ConversionError("Zeitüberschreitung") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    @MainActor func testCancelledDeletionKeepsChoiceAndRepromptsForCurrentTitles() async throws {
+        try title("first", .game, key: "10144000")
+        try title("second", .game, key: "10145000")
+        let pack = ArchiveStore(directory: root)
+        pack.scan([root])
+        try await awaitIdle { pack.busy }
+        let first = try XCTUnwrap(pack.pending.first)
+        let second = try XCTUnwrap(pack.pending.last)
+        var prompts = [[URL]]()
+        pack.cleanup.mode = .delete
+        pack.cleanup.confirmDeletion = { paths in
+            prompts.append(paths)
+            return prompts.count == 2
+        }
+        pack.start()
+        XCTAssertFalse(pack.busy)
+        XCTAssertEqual(pack.cleanup.mode, .delete)
+        XCTAssertTrue(pack.outputs.isEmpty)
+        XCTAssertEqual(pack.cleanup.deleted, 0)
+        pack.excluded.insert(second.id)
+        pack.start()
+        try await awaitIdle { pack.busy }
+        XCTAssertEqual(prompts, [[first.game.folder, second.game.folder], [first.game.folder]])
+        XCTAssertEqual(pack.cleanup.mode, .keep)
+        XCTAssertEqual(pack.cleanup.deleted, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.game.folder.path))
+        let archive = try XCTUnwrap(pack.outputs[first.id])
+
+        let unpack = RestoreStore()
+        unpack.scan([archive])
+        try await awaitIdle { unpack.busy }
+        unpack.cleanup.mode = .delete
+        unpack.cleanup.confirmDeletion = { _ in false }
+        unpack.start()
+        XCTAssertFalse(unpack.busy)
+        XCTAssertEqual(unpack.cleanup.mode, .delete)
+        XCTAssertTrue(unpack.outputs.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: archive.path))
+        unpack.cleanup.mode = .keep
+        unpack.start()
+        try await awaitIdle { unpack.busy }
+        XCTAssertEqual(unpack.outputs.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: archive.path))
+    }
+
+    @MainActor func testStopAfterCurrentArchiveIncludesCleanupAndCanResume() async throws {
+        try title("first", .game, key: "10144000")
+        try title("update", .update, key: "10144000", version: 16)
+        try title("second", .game, key: "10145000")
+        let store = ArchiveStore(directory: root)
+        store.scan([root])
+        try await awaitIdle { store.busy }
+        XCTAssertEqual(store.pending.count, 2)
+        let first = try XCTUnwrap(store.pending.first)
+        let second = try XCTUnwrap(store.pending.last)
+        store.cleanup.mode = .delete
+        store.cleanup.confirmDeletion = { _ in true }
+        store.start()
+        XCTAssertEqual(store.current, first.id)
+        store.cancel()
+        store.cancel()
+        XCTAssertTrue(store.stopping)
+        XCTAssertTrue(store.busy)
+        try await awaitIdle { store.busy }
+        XCTAssertFalse(store.stopping)
+        XCTAssertTrue(store.failures.isEmpty)
+        let archive = try XCTUnwrap(store.outputs[first.id])
+        XCTAssertEqual(try WUAExtractor.preview(archive).titles.count, first.titles.count)
+        XCTAssertEqual(store.cleanup.deleted, first.titles.count)
+        XCTAssertEqual(store.pending.map(\.id), [second.id])
+        for item in first.titles { XCTAssertFalse(FileManager.default.fileExists(atPath: item.folder.path)) }
+        for item in second.titles { XCTAssertTrue(FileManager.default.fileExists(atPath: item.folder.path)) }
+        store.start()
+        try await awaitIdle { store.busy }
+        XCTAssertEqual(store.outputs.count, 2)
+        XCTAssertEqual(store.outputs[first.id], archive)
+        XCTAssertTrue(store.pending.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.game.folder.path))
+    }
+
+    @MainActor func testStopAfterCurrentRestoreLeavesNextArchiveWaiting() async throws {
+        let a = try sampleArchive()
+        let b = root.appendingPathComponent("second.wua")
+        try FileManager.default.copyItem(at: a, to: b)
+        let store = RestoreStore()
+        store.scan([a, b])
+        try await awaitIdle { store.busy }
+        XCTAssertEqual(store.pending.count, 2)
+        let first = try XCTUnwrap(store.pending.first)
+        let second = try XCTUnwrap(store.pending.last)
+        store.start()
+        store.cancel()
+        XCTAssertTrue(store.stopping)
+        try await awaitIdle { store.busy }
+        XCTAssertFalse(store.stopping)
+        XCTAssertTrue(store.failures.isEmpty)
+        let output = try XCTUnwrap(store.outputs[first.source])
+        XCTAssertFalse(try WUACatalog.discover([output]).titles.isEmpty)
+        XCTAssertEqual(store.pending.map(\.source), [second.source])
+        store.start()
+        try await awaitIdle { store.busy }
+        XCTAssertEqual(store.outputs.count, 2)
+        XCTAssertEqual(store.outputs[first.source], output)
+    }
+
+    @MainActor func testFailedCurrentArchiveDoesNotStartNextAfterStop() async throws {
+        try title("first", .game, key: "10144000")
+        try title("second", .game, key: "10145000")
+        let store = ArchiveStore(directory: root)
+        store.scan([root])
+        try await awaitIdle { store.busy }
+        let first = try XCTUnwrap(store.pending.first)
+        try FileManager.default.removeItem(at: first.game.folder.appendingPathComponent("code/app.xml"))
+        store.start()
+        store.cancel()
+        try await awaitIdle { store.busy }
+        XCTAssertNotNil(store.failures[first.id])
+        XCTAssertEqual(store.failures.count, 1)
+        XCTAssertTrue(store.outputs.isEmpty)
+        XCTAssertEqual(store.pending.count, 2)
+        XCTAssertFalse(store.stopping)
+    }
+
+    @MainActor func testCancelScanStillStopsImmediately() async throws {
+        try title("game", .game)
+        let store = ArchiveStore(directory: root)
+        store.scan([root])
+        store.cancel()
+        try await awaitIdle { store.busy }
+        XCTAssertTrue(store.plans.isEmpty)
+        XCTAssertFalse(store.stopping)
+        XCTAssertNil(store.error)
+    }
+}
+
+extension WUATests {
+    @MainActor func testPackAndRestoreSavedQueuesAndPublishReceipt() async throws {
+        let game = try title("one", .game)
+        try title("two", .game, key: "10145000")
+        let path = root.appendingPathComponent("pack.json")
+        let pack = ArchiveStore(directory: root)
+        pack.attach(path)
+        pack.scan([root])
+        try await awaitIdle { pack.busy }
+        pack.cleanup.protectedRoots.insert(game)
+        pack.start()
+        pack.cancel()
+        try await awaitIdle { pack.busy }
+        pack.batch.flush()
+        let newPack = ArchiveStore()
+        newPack.attach(path)
+        XCTAssertTrue(newPack.batch.restored)
+        XCTAssertTrue(newPack.cleanup.protectedRoots.contains(game))
+        XCTAssertEqual(newPack.pending.count, 1)
+        XCTAssertEqual(newPack.outputs.count, 1)
+        newPack.start()
+        try await awaitIdle { newPack.busy }
+        newPack.batch.flush()
+        XCTAssertEqual(newPack.outputs.count, 2)
+        let file = root.appendingPathComponent("restore.json")
+        let unpack = RestoreStore()
+        unpack.attach(file)
+        unpack.scan(Array(newPack.outputs.values))
+        try await awaitIdle { unpack.busy }
+        unpack.batch.flush()
+        let item = try XCTUnwrap(unpack.entries.first)
+        let output = root.appendingPathComponent("recovered")
+        try QueueStorage(file).published(Receipt(key: item.source.absoluteString, output: output, bytes: 0, verified: true))
+        let recovered = RestoreStore()
+        recovered.attach(file)
+        XCTAssertEqual(recovered.outputs[item.source], output)
+        XCTAssertEqual(recovered.pending.count, 1)
+        XCTAssertEqual(recovered.cleanup.mode, .keep)
+        XCTAssertFalse(recovered.busy)
+    }
+
+    @MainActor func testStopFromPauseFinishesOnlyCurrentArchive() async throws {
+        try title("first", .game)
+        try title("second", .game, key: "10145000")
+        let store = ArchiveStore(directory: root)
+        store.scan([root])
+        try await awaitIdle { store.busy }
+        store.start()
+        store.batch.togglePause()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(store.outputs.isEmpty)
+        store.cancel()
+        try await awaitIdle { store.busy }
+        XCTAssertFalse(store.batch.paused)
+        XCTAssertEqual(store.outputs.count, 1)
+        XCTAssertEqual(store.pending.count, 1)
+    }
+
+    func testNASWaitsForOriginalShareAndResumes() async throws {
+        let expected = NASRetry.Mount(path: root.path, device: 42, remote: true, share: "NAS/Share")
+        let other = NASRetry.Mount(path: root.path, device: 22, remote: true, share: "other/Share")
+        let monitor = ShareMonitor(required: [expected.path: expected.share], reachable: { _ in true })
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let tables: @Sendable () -> [NASRetry.Mount] = {
+            calls.withLock { n in
+                n += 1
+                return n == 1 ? [] : n == 2 ? [other] : [expected]
+            }
+        }
+        let notices = OSAllocatedUnfairLock(initialState: [String]())
+        try await monitor.wait(mounts: tables, checkInterval: .milliseconds(1), waiting: { notice in
+            notices.withLock { $0.append(notice?.offline ?? "online") }
+        })
+        XCTAssertEqual(notices.withLock { $0 }, [expected.path, expected.path, "online"])
+        let policy = NASRetry(monitor: monitor, mounts: { [expected] })
+        XCTAssertTrue(policy.eligibleForFinalPass(DiskFile.failure(root, EIO)))
+        XCTAssertFalse(policy.eligibleForFinalPass(DiskFile.failure(root, EACCES)))
+    }
+
+    func testStopWhileOfflineReturnsWithoutStartingJob() async throws {
+        let control = WorkControl()
+        let monitor = ShareMonitor(required: [root.path: "NAS/Game"])
+        do {
+            try await WorkControl.$current.withValue(control) {
+                try await monitor.wait(mounts: { [] }, checkInterval: .milliseconds(1),
+                                       waiting: { _ in control.stopAfterCurrent() })
+            }
+            XCTFail("Expected stop")
+        } catch is CancellationError {}
+    }
+}
+
+extension WUATests {
+    @MainActor func testRepairAndRetryOnlySelectedFailedArchive() async throws {
+        try title("first", .game, key: "10144000")
+        try title("second", .game, key: "10145000")
+        let pack = ArchiveStore(directory: root)
+        pack.scan([root])
+        try await awaitIdle { pack.busy }
+        let first = try XCTUnwrap(pack.pending.first)
+        let xml = first.game.folder.appendingPathComponent("code/app.xml")
+        let original = try Data(contentsOf: xml)
+        try Data([0]).write(to: xml)
+        pack.start()
+        pack.cancel()
+        try await awaitIdle { pack.busy }
+        XCTAssertEqual(pack.failures.count, 1)
+        try original.write(to: xml)
+        pack.start(onlyFailed: true)
+        try await awaitIdle { pack.busy }
+        XCTAssertEqual(pack.outputs.count, 1)
+        XCTAssertNotNil(pack.outputs[first.id])
+        XCTAssertTrue(pack.failures.isEmpty)
+        XCTAssertEqual(pack.pending.count, 1)
+        XCTAssertFalse(pack.batch.issues.isEmpty)
     }
 }

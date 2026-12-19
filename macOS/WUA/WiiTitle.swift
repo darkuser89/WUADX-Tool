@@ -34,8 +34,8 @@ private final class TitleXML: NSObject, XMLParserDelegate {
     }
 }
 
-struct WiiTitle: Sendable {
-    enum Kind: String, Sendable { case game = "00050000", update = "0005000e", dlc = "0005000c" }
+struct WiiTitle: Equatable, Codable, Sendable {
+    enum Kind: String, Codable, Sendable { case game = "00050000", update = "0005000e", dlc = "0005000c" }
 
     // Only the three regional Lost Reavers Notice applications may omit
     // content. Match the complete ID from app.xml, never the folder name.
@@ -110,8 +110,10 @@ struct WiiTitle: Sendable {
         if kind == .game {
             let code = try FileManager.default.contentsOfDirectory(at: folder.appendingPathComponent("code", isDirectory: true),
                                                                    includingPropertiesForKeys: [.isRegularFileKey])
-            guard code.contains(where: { $0.pathExtension.lowercased() == "rpx" &&
-                (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }) else {
+            guard try code.contains(where: { url in
+                guard url.pathExtension.lowercased() == "rpx" else { return false }
+                return try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+            }) else {
                 throw ConversionError(tr("Im Grundspiel fehlt die RPX-Datei."))
             }
         }
@@ -128,7 +130,7 @@ struct WiiTitle: Sendable {
     }
 }
 
-struct WUAPlan: Identifiable, Sendable {
+struct WUAPlan: Identifiable, Equatable, Codable, Sendable {
     let game: WiiTitle
     let update: WiiTitle?
     let dlc: WiiTitle?

@@ -53,6 +53,8 @@ struct ContentView: View {
                         Button(tr("Suche stoppen")) { store.stopSearch() }
                     }
                 }
+                BatchView(batch: store.batch, stopping: store.stopping, preparing: store.preparing,
+                          retryCount: store.failedCount, retry: store.retryFailed)
                 if store.busy {
                     progress
                 } else if !store.entries.isEmpty && !store.preparing && store.waitingCount == 0 {
@@ -224,24 +226,26 @@ struct ContentView: View {
 
     private var progress: some View {
         HStack(spacing: 20) {
-            VStack(spacing: 5) {
-                HStack {
-                    if store.stopping {
-                        Text(tr("Wird abgebrochen …"))
-                    } else if let index = store.activeIndex {
-                        Text(tr("Datei %@ von %@ · %@", index + 1, store.entries.count, tr(store.update?.phase.rawValue ?? "Vorbereiten")))
-                    } else {
-                        Text(tr("Dateien werden gelesen …"))
+            if let retry = store.cleanup.retry {
+                NASRetryView(wait: retry)
+            } else if let progress = store.cleanup.progress {
+                CleanupProgressView(progress: progress)
+            } else {
+                VStack(spacing: 5) {
+                    HStack {
+                        if let index = store.activeIndex {
+                            Text(tr("Datei %@ von %@ · %@", index + 1, store.entries.count, tr(store.update?.phase.rawValue ?? "Vorbereiten")))
+                        } else {
+                            Text(tr("Dateien werden gelesen …"))
+                        }
+                        Spacer()
+                        Text((store.update?.fraction ?? 0).formatted(.percent.precision(.fractionLength(1))))
+                            .monospacedDigit()
                     }
-                    Spacer()
-                    Text((store.update?.fraction ?? 0).formatted(.percent.precision(.fractionLength(1))))
-                        .monospacedDigit()
+                    ProgressView(value: store.update?.fraction ?? 0)
                 }
-                ProgressView(value: store.update?.fraction ?? 0)
             }
-            Button(tr("Abbrechen")) { store.cancel() }
-                .keyboardShortcut(.cancelAction).disabled(store.stopping)
-                .help(tr("Aktuelle Konvertierung abbrechen und die Warteschlange anhalten."))
+            QueueStopControl(stopping: store.stopping, scanning: false) { store.cancel() }
         }
         .frame(height: 38)
     }

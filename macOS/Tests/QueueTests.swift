@@ -84,8 +84,13 @@ final class QueueTests: XCTestCase {
         try await settle(store)
         store.start()
         store.cancel()
+        XCTAssertTrue(store.stopping)
+        XCTAssertTrue(store.busy)
         try await settle(store)
-        XCTAssertEqual(store.waitingCount, 2)
+        XCTAssertFalse(store.stopping)
+        XCTAssertEqual(store.waitingCount, 1)
+        XCTAssertEqual(store.outputs.map(\.lastPathComponent), ["groß.wux"])
+        XCTAssertEqual(store.failedCount, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: url("klein.wux").path))
         store.start()
         try await settle(store)
@@ -508,12 +513,22 @@ extension QueueTests {
         store.enqueue([input])
         try await settle(store)
         store.cleanup.mode = .delete
-        store.cleanup.confirmDeletion = { _ in false }
-        store.start()
-        XCTAssertFalse(store.busy)
-        XCTAssertEqual(store.waitingCount, 1)
-        XCTAssertEqual(store.cleanup.mode, .keep)
+        var prompts = 0
+        store.cleanup.confirmDeletion = { _ in
+            prompts += 1
+            return false
+        }
+        for attempt in 1...2 {
+            store.start()
+            XCTAssertEqual(prompts, attempt)
+            XCTAssertFalse(store.busy)
+            XCTAssertEqual(store.waitingCount, 1)
+            XCTAssertEqual(store.cleanup.mode, .delete)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: input.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url("a.wux").path))
+        }
         store.verify = false
+        XCTAssertEqual(store.cleanup.mode, .keep)
         store.cleanup.mode = .delete
         store.cleanup.confirmDeletion = { _ in XCTFail("Unverified cleanup"); return true }
         store.start()
@@ -535,5 +550,150 @@ extension QueueTests {
         }
         XCTAssertEqual(changed.report.warnings.count, 1)
         XCTAssertEqual(try Data(contentsOf: input), Data([3]))
+    }
+}
+
+extension QueueTests {
+    @MainActor func testPersistentQueuePreservesDestinationAndSkipsFinishedJobs() async throws {
+        let file = url("queue.json")
+        let destination = url("dest")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        for name in ["a.wud", "b.wud"] { try Data(count: 65536).write(to: url(name)) }
+        let store = ConversionStore()
+        store.attach(file)
+        store.enqueue([url("a.wud"), url("b.wud")])
+        try await settle(store)
+        store.setDirectory(destination)
+        store.setFolderFilter(.wud)
+        store.cleanup.mode = .delete
+        store.cleanup.confirmDeletion = { _ in true }
+        store.start()
+        store.cancel()
+        try await settle(store)
+        store.batch.flush()
+        XCTAssertEqual(store.cleanup.deleted, 1)
+        let recovered = ConversionStore()
+        recovered.attach(file)
+        XCTAssertTrue(recovered.batch.restored)
+        XCTAssertFalse(recovered.busy)
+        XCTAssertEqual(recovered.cleanup.mode, .keep)
+        XCTAssertEqual(recovered.folderFilter, .wud)
+        XCTAssertEqual(recovered.directory?.path, destination.resolvingSymlinksInPath().path)
+        XCTAssertEqual(recovered.outputs.count, 1)
+        XCTAssertEqual(recovered.waitingCount, 1)
+        recovered.start()
+        try await settle(recovered)
+        XCTAssertEqual(recovered.outputs.count, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url("b.wud").path))
+        recovered.clear()
+        recovered.batch.flush()
+        XCTAssertNil(try QueueStorage(file).load())
+    }
+
+    @MainActor func testPauseAndContinueWithoutRestartingOrSkipping() async throws {
+        let store = ConversionStore()
+        let input = url("pause.wud")
+        try Data(count: 8 * 1024 * 1024).write(to: input)
+        store.enqueue([input])
+        try await settle(store)
+        store.start()
+        XCTAssertTrue(store.batch.preventingSleep)
+        store.batch.togglePause()
+        XCTAssertTrue(store.batch.paused)
+        XCTAssertFalse(store.batch.preventingSleep)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(store.busy)
+        XCTAssertTrue(store.outputs.isEmpty)
+        store.batch.togglePause()
+        XCTAssertTrue(store.batch.preventingSleep)
+        try await settle(store)
+        XCTAssertFalse(store.batch.preventingSleep)
+        XCTAssertEqual(store.outputs.count, 1)
+        XCTAssertEqual(store.batch.fraction, 1)
+    }
+
+    @MainActor func testLogExportAndRetryOnlyFailedDiscs() async throws {
+        let store = ConversionStore()
+        try Data(count: 0).write(to: url("fix.wud"))
+        try Data(count: 65536).write(to: url("other.wud"))
+        store.enqueue([url("fix.wud"), url("other.wud")])
+        try await settle(store)
+        XCTAssertEqual(store.failedCount, 1)
+        try store.batch.export(to: url("errors.txt"))
+        XCTAssertTrue(try String(contentsOf: url("errors.txt"), encoding: .utf8).contains(url("fix.wud").path))
+        try Data(count: 65536).write(to: url("fix.wud"))
+        store.retryFailed()
+        try await settle(store)
+        XCTAssertEqual(store.failedCount, 0)
+        XCTAssertEqual(store.waitingCount, 1)
+        XCTAssertEqual(store.outputs.map(\.lastPathComponent), ["fix.wux"])
+    }
+
+    @MainActor func testBatchRateProgressAndPauseAccounting() {
+        let batch = Batch()
+        batch.begin(4, locations: [])
+        batch.update(fraction: 0, bytes: 0, phase: "read", at: 1)
+        batch.update(fraction: 0.5, bytes: 15_000_000, phase: "read", at: 2)
+        XCTAssertEqual(batch.speed, 15, accuracy: 0.01)
+        XCTAssertEqual(batch.fraction, 0.125)
+        batch.togglePause()
+        batch.update(fraction: 1, bytes: 20_000_000, phase: "read", at: 3)
+        XCTAssertEqual(batch.fraction, 0.125)
+        batch.requestStop()
+        XCTAssertFalse(batch.paused)
+        batch.completed()
+        XCTAssertEqual(batch.fraction, 0.25)
+        batch.end()
+        XCTAssertFalse(batch.preventingSleep)
+    }
+
+    func testAdaptiveLimitsBackOffAndRecover() {
+        var window = AdaptiveWindow(maximum: 4, now: 0)
+        for _ in 0..<16 { window.completed(now: 1) }
+        XCTAssertEqual(window.limit, 3)
+        for _ in 0..<16 { window.completed(now: 6) }
+        XCTAssertEqual(window.limit, 2)
+        for _ in 0..<16 { window.completed(now: 7) }
+        XCTAssertEqual(window.limit, 3)
+        var sizer = TransferSizer(network: true)
+        for _ in 0..<10 { sizer.observe(seconds: 1) }
+        XCTAssertEqual(sizer.size, 512 * 1024)
+        for _ in 0..<10 { sizer.observe(seconds: 0.01) }
+        XCTAssertEqual(sizer.size, 4 * 1024 * 1024)
+    }
+}
+
+extension QueueTests {
+    func testCrashRecoveryReplaysMultipleCompletionsAndResetsRunningEntry() throws {
+        let storage = QueueStorage(url("batch.json"))
+        var rows = ["a", "b", "c"].map { ConversionStore.Entry(source: url($0 + ".wud")) }
+        for i in rows.indices { rows[i].state = .running }
+        storage.save(QueueDocument(discs: rows), clearReceipt: true) { message in XCTFail(message) }
+        for i in 0..<2 {
+            try storage.published(Receipt(key: rows[i].id.uuidString, output: url("\(i).wux"),
+                                          bytes: 42, verified: true))
+        }
+        let document = try XCTUnwrap(storage.load())
+        XCTAssertEqual(document.discs.compactMap(\.output), [url("0.wux"), url("1.wux")])
+        XCTAssertEqual(document.discs[2].state, .waiting)
+        storage.save(document, clearReceipt: true) { message in XCTFail(message) }
+        XCTAssertEqual(try storage.load()?.discs[1].state, .finished(bytes: 42, verified: true))
+    }
+
+    func testReceiptFailureKeepsVerifiedResultAndOriginal() async throws {
+        let input = url("source.wud")
+        let output = url("verified.wux")
+        try Data([1]).write(to: input)
+        let result = try await SourceCleanupJob.runWithRetry(
+            .file(input), destination: output, action: .delete([input]), waiting: { _ in },
+            published: { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+        ) {
+            try Data([2]).write(to: output)
+            return (42, output)
+        }
+        XCTAssertEqual(result.report.warnings.count, 1)
+        XCTAssertEqual(result.report.deleted, 0)
+        XCTAssertEqual(try Data(contentsOf: input), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: output), Data([2]))
     }
 }

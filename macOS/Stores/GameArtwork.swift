@@ -6,6 +6,7 @@ enum GameArtwork: Hashable, Sendable {
     case title(game: URL, update: URL?)
     case disc(URL)
     case embedded(Data?)
+    case archive(URL)
 
     init(_ plan: WUAPlan) {
         self = .title(game: plan.game.folder, update: plan.update?.folder)
@@ -15,7 +16,7 @@ enum GameArtwork: Hashable, Sendable {
         switch self {
         case let .title(game, update):
             return [game, update].compactMap { $0?.appendingPathComponent("meta/iconTex.tga", isDirectory: false) }
-        case .embedded: return []
+        case .embedded, .archive: return []
         case let .disc(url):
             let base = url.deletingPathExtension()
             return ["png", "jpg", "jpeg", "tga"].map { base.appendingPathExtension($0) }
@@ -28,6 +29,11 @@ actor GameArtworkLoader {
     static let shared = GameArtworkLoader()
 
     func image(for artwork: GameArtwork) -> CGImage? {
+        if case let .archive(url) = artwork {
+            guard let preview = try? WUAExtractor.preview(url), let bytes = preview.icon,
+                  let type = UTType(filenameExtension: "tga") else { return nil }
+            return decode(bytes, type: type)
+        }
         if case let .embedded(bytes) = artwork {
             guard let bytes, let type = UTType(filenameExtension: "tga") else { return nil }
             return decode(bytes, type: type)

@@ -40,7 +40,7 @@ struct Converter {
         }
         let bytes = try output.length()
         try output.finish()
-        try Task.checkCancellation()
+        try WorkControl.checkpoint()
         if verify {
             let result = try DiscImage(temp, raw: input.info.compressed)
             guard result.info.compressed != input.info.compressed,
@@ -52,7 +52,7 @@ struct Converter {
         guard try input.file.length() == input.info.diskBytes else {
             throw ConversionError(tr("Die Größe der Eingabedatei hat sich geändert."))
         }
-        try Task.checkCancellation()
+        try WorkControl.checkpoint()
         try output.publish(to: destination)
         published = true
         return bytes
@@ -68,9 +68,9 @@ struct Converter {
         var lookup = [SHA256.Digest: UInt32](minimumCapacity: count)
         var table = [UInt32]()
         table.reserveCapacity(count)
-        // A WUX sector stays 32 KiB. Transfer up to 64 sectors at once and
-        // compare duplicates in the pending output before reading from disk.
-        let batch = 64 * block
+        // Compare duplicates in the pending output before reading from disk.
+        var transfer = TransferSizer(network: DiskFile.isRemote(source) || DiskFile.isRemote(destination.deletingLastPathComponent()))
+        let batch = transfer.capacity
         var inputBytes = [UInt8](repeating: 0, count: batch)
         var pending = [UInt8](repeating: 0, count: batch)
         var previous = [UInt8](repeating: 0, count: block)
@@ -86,13 +86,19 @@ struct Converter {
             written += used
             used = 0
         }
-        for offset in stride(from: 0, to: length, by: batch) {
-            try Task.checkCancellation()
+        var offset = 0
+        while offset < length {
+            try WorkControl.checkpoint()
             if offset >= nextReport {
                 progress(Update(phase: .compress, completed: offset, total: length))
                 nextReport = offset + max(batch, length / 1000)
             }
-            let size = min(batch, length - offset)
+            let size = min(transfer.size, length - offset)
+            let started = ProcessInfo.processInfo.systemUptime
+            defer {
+                transfer.observe(seconds: ProcessInfo.processInfo.systemUptime - started)
+                offset += size
+            }
             try inputBytes.withUnsafeMutableBytes { bytes in
                 try input.file.read(into: UnsafeMutableRawBufferPointer(rebasing: bytes[..<size]), at: offset)
                 let end = ((size + block - 1) / block) * block
@@ -141,17 +147,24 @@ struct Converter {
                         progress: (Update) -> Void) throws {
         let phase: Update.Phase = other == nil ? .decompress : .verify
         let length = input.info.originalBytes
-        let chunk = 2 * 1024 * 1024
+        var transfer = TransferSizer(network: DiskFile.isRemote(source) || DiskFile.isRemote(destination.deletingLastPathComponent()))
+        let chunk = transfer.capacity
         var left = [UInt8](repeating: 0, count: chunk)
         var right = left
         var nextReport = 0
-        for offset in stride(from: 0, to: length, by: chunk) {
-            try Task.checkCancellation()
+        var offset = 0
+        while offset < length {
+            try WorkControl.checkpoint()
             if offset >= nextReport {
                 progress(Update(phase: phase, completed: offset, total: length))
                 nextReport = offset + max(chunk, length / 1000)
             }
-            let count = min(chunk, length - offset)
+            let count = min(transfer.size, length - offset)
+            let started = ProcessInfo.processInfo.systemUptime
+            defer {
+                transfer.observe(seconds: ProcessInfo.processInfo.systemUptime - started)
+                offset += count
+            }
             try left.withUnsafeMutableBytes { bytes in
                 let region = UnsafeMutableRawBufferPointer(rebasing: bytes[..<count])
                 try input.read(into: region, at: offset)

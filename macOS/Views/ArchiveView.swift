@@ -64,20 +64,30 @@ struct ArchiveView: View {
                 }
             }
             CleanupControl(cleanup: store.cleanup, mode: .pack, canStart: !store.busy && !store.pending.isEmpty)
+            BatchView(batch: store.batch, stopping: store.stopping, preparing: store.scanning,
+                      retryCount: store.busy ? 0 : store.pending.filter { store.failures[$0.id] != nil }.count) {
+                store.start(onlyFailed: true)
+            }
             if store.busy {
                 HStack {
-                    VStack(spacing: 5) {
-                        HStack {
-                            Text(store.stopping ? tr("Abbrechen …") : (store.scanning ? tr("Ordner durchsuchen …") :
-                                    (store.status?.phase ?? tr("Archiv vorbereiten …"))))
-                            Spacer()
-                            if let status = store.status {
-                                Text(status.fraction.formatted(.percent.precision(.fractionLength(1)))).monospacedDigit()
+                    if let retry = store.cleanup.retry {
+                        NASRetryView(wait: retry)
+                    } else if let progress = store.cleanup.progress {
+                        CleanupProgressView(progress: progress)
+                    } else {
+                        VStack(spacing: 5) {
+                            HStack {
+                                Text(store.scanning ? tr("Ordner durchsuchen …") :
+                                        (store.status?.phase ?? tr("Archiv vorbereiten …")))
+                                Spacer()
+                                if let status = store.status {
+                                    Text(status.fraction.formatted(.percent.precision(.fractionLength(1)))).monospacedDigit()
+                                }
                             }
+                            ProgressView(value: store.status?.fraction ?? 0)
                         }
-                        ProgressView(value: store.status?.fraction ?? 0)
                     }
-                    Button(tr("Abbrechen")) { store.cancel() }.keyboardShortcut(.cancelAction).disabled(store.stopping)
+                    QueueStopControl(stopping: store.stopping, scanning: store.scanning) { store.cancel() }
                 }
             } else if !store.plans.isEmpty {
                 HStack {

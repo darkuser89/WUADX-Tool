@@ -5,7 +5,8 @@ import UniformTypeIdentifiers
 @Observable @MainActor
 final class ConversionStore {
     let cleanup = SourceCleanup()
-    enum FolderFilter: String, CaseIterable {
+    let batch = Batch()
+    enum FolderFilter: String, Codable, CaseIterable {
         case both = "Beide"
         case wud = "Nur WUD"
         case wux = "Nur WUX"
@@ -19,14 +20,14 @@ final class ConversionStore {
         }
     }
 
-    struct Entry: Identifiable, Sendable {
-        enum State: Equatable, Sendable {
+    struct Entry: Identifiable, Codable, Sendable {
+        enum State: Equatable, Codable, Sendable {
             case inspecting, waiting, running
             case finished(bytes: Int, verified: Bool)
             case failed(String)
         }
 
-        let id = UUID()
+        var id = UUID()
         let source: URL
         var fromFolder = false
         var root: URL?
@@ -77,7 +78,10 @@ final class ConversionStore {
     @ObservationIgnored private var cleanupAction: CleanupAction = .keep
     @ObservationIgnored private var cleanupIDs = Set<UUID>()
     var verify = true {
-        didSet { if !verify { cleanup.mode = .keep } }
+        didSet {
+            if !verify { cleanup.mode = .keep }
+            if !busy && !items.isEmpty { save() }
+        }
     }
     var error: String?
     @ObservationIgnored var afterStop: (() -> Void)?
@@ -115,7 +119,9 @@ final class ConversionStore {
 
     func setDirectory(_ folder: URL?) {
         guard !busy else { return }
+        defer { save() }
         directory = folder?.resolvingSymlinksInPath()
+        if let directory { batch.remember([directory]) }
         for index in items.indices where items[index].state == .waiting {
             items[index].destination = nil
             items[index].destinationLabel = nil
@@ -130,6 +136,7 @@ final class ConversionStore {
         guard !stopping, !urls.isEmpty else { return }
         if !busy && !scanning && !items.isEmpty && items.allSatisfy({ $0.output != nil }) { clear() }
         if !busy { cleanup.added(urls) }
+        batch.remember(urls)
         pendingInputs += urls
         if !scanning { scanNext() }
     }
@@ -207,9 +214,11 @@ final class ConversionStore {
         }
         for issue in result.issues where known.insert(issue.url.standardizedFileURL.path).inserted {
             var entry = Entry(source: issue.url)
+            batch.log(issue.url.path, issue.message)
             entry.state = .failed(issue.message)
             items.append(entry)
         }
+        save()
         beginInspection()
     }
 
@@ -221,7 +230,7 @@ final class ConversionStore {
 
     // One inspector keeps the ordering deterministic across several drops.
     private func inspectFiles() async {
-        defer { inspecting = false }
+        defer { inspecting = false; save() }
         while let entry = items.first(where: { $0.state == .inspecting && included($0) }) {
             let result = await Task.detached {
                 Result { try DiscImage(entry.source).info }
@@ -232,7 +241,9 @@ final class ConversionStore {
                 items[index].info = info
                 items[index].state = .waiting
                 assignDestination(at: index)
+                if busy { batch.add() }
             case .failure(let issue):
+                batch.failure(entry.source, issue)
                 items[index].state = .failed(issue.localizedDescription)
             }
             advance()
@@ -263,12 +274,13 @@ final class ConversionStore {
         guard !busy else { return }
         items.removeAll { $0.id == id }
         reserved = Set(items.compactMap { $0.destination?.standardizedFileURL.path.lowercased() })
-        if items.isEmpty && !scanning { clear() }
+        if items.isEmpty && !scanning { clear() } else { save() }
     }
 
     func clear() {
         guard !busy else { return }
         stopSearch()
+        retryIDs = nil
         items.removeAll()
         cleanup.reset()
         reserved.removeAll()
@@ -276,15 +288,61 @@ final class ConversionStore {
         preparedRoots.removeAll()
         directory = nil
         error = nil
+        batch.reset()
+        save()
+    }
+
+    @ObservationIgnored private var lastPass = Set<UUID>()
+    @ObservationIgnored private var replaying = false
+    @ObservationIgnored private var retryIDs: Set<UUID>?
+
+    func attach(_ url: URL) {
+        guard let state = batch.attach(url, cleanup: cleanup) else { return }
+        directory = state.directory
+        folderFilter = state.filter
+        verify = state.verify
+        items = state.discs
+        discoveredFolders = state.folders
+        reserved = Set(items.compactMap { $0.destination?.standardizedFileURL.path.lowercased() })
+        if preparing { beginInspection() }
+    }
+
+    private func save() {
+        batch.save(QueueDocument(directory: directory, discs: items, filter: folderFilter,
+                                 verify: verify, folders: discoveredFolders), cleanup: cleanup,
+                   clearReceipt: worker == nil)
+    }
+
+    func retryFailed() {
+        guard !busy, !preparing else { return }
+        let ids = Set(entries.filter(\.failed).map(\.id))
+        guard !ids.isEmpty else { return }
+        for i in items.indices where ids.contains(items[i].id) {
+            items[i].state = .inspecting
+            items[i].destination = nil
+        }
+        reserved = Set(items.compactMap { $0.destination?.standardizedFileURL.path.lowercased() })
+        retryIDs = ids
+        inspecting = true
+        Task {
+            await inspectFiles()
+            if retryIDs != nil { start() }
+        }
     }
 
     func start() {
-        guard !busy, waitingCount > 0 else { return }
-        let queue = entries.filter { $0.state == .waiting }
+        guard !busy else { return }
+        let selected = retryIDs
+        retryIDs = nil
+        let queue = entries.filter { $0.state == .waiting && selected?.contains($0.id) != false }
+        guard !queue.isEmpty else { return }
         guard let action = cleanup.begin(sources: queue.map(\.source), verified: verify) else { return }
         preparedRoots.removeAll()
         cleanupAction = action
         cleanupIDs = Set(queue.map(\.id))
+        retryIDs = selected
+        batch.begin(queue.count, locations: queue.map(\.source) + [directory].compactMap { $0 })
+        save()
         busy = true
         advance()
     }
@@ -292,7 +350,7 @@ final class ConversionStore {
     // Only the completion of the current worker can release the next job.
     private func advance() {
         guard busy, worker == nil else { return }
-        if !stopping, let index = items.firstIndex(where: { included($0) && ($0.state == .waiting || $0.state == .inspecting) }) {
+        if !stopping, let index = items.firstIndex(where: { retryIDs?.contains($0.id) != false && included($0) && ($0.state == .waiting || $0.state == .inspecting) }) {
             let entry = items[index]
             guard let info = entry.info, let target = entry.destination else { return }
             items[index].state = .running
@@ -307,26 +365,43 @@ final class ConversionStore {
             } else {
                 folders = []
             }
+            let context = batch.job(key: entry.id.uuidString, source: entry.source, cleanup: cleanup, finalPass: replaying) { [weak self] in
+                self?.update = nil
+            }
+            let cleanupProgress = cleanup.reporter()
             let task = Task.detached(priority: .userInitiated) { [self] in
-                if let destination, let root = entry.root {
-                    let tree = OutputTree(root: root, destination: destination)
-                    if !folders.isEmpty {
-                        let failures = try tree.recreate(folders)
-                        if failures > 0 {
-                            await MainActor.run {
-                                self.error = tr("Einige Unterordner konnten nicht angelegt werden (%@). Die übrigen Dateien werden weiter verarbeitet.", failures)
+                try await context.run {
+                    if let destination, let root = entry.root {
+                        let tree = OutputTree(root: root, destination: destination)
+                        if !folders.isEmpty {
+                            let failures = try tree.recreate(folders)
+                            if failures > 0 {
+                                await MainActor.run {
+                                    self.error = tr("Einige Unterordner konnten nicht angelegt werden (%@). Die übrigen Dateien werden weiter verarbeitet.", failures)
+                                }
                             }
                         }
                     }
-                    try tree.ensureDirectory(for: entry.source.deletingLastPathComponent())
-                }
-                return try SourceCleanupJob.run(.file(entry.source), action: action) {
-                    let bytes = try job.run(expected: info) { progress in
-                        Task { @MainActor in
-                            if self.runID == id && self.worker != nil { self.update = progress }
+                    return try await SourceCleanupJob.runWithRetry(
+                        .file(entry.source), destination: target, action: action, retry: context.retry,
+                        progress: cleanupProgress, waiting: context.waiting,
+                        published: { bytes, url in try context.published(url, bytes: bytes, verified: job.verify) }
+                    ) {
+                        if let destination, let root = entry.root {
+                            try OutputTree(root: root, destination: destination)
+                                .ensureDirectory(for: entry.source.deletingLastPathComponent())
                         }
+                        let bytes = try job.run(expected: info) { progress in
+                            Task { @MainActor in
+                                if self.runID == id && self.worker != nil && self.cleanup.retry == nil {
+                                    self.update = progress
+                                    let fraction = job.verify ? ((progress.phase == .verify ? 1 : 0) + progress.fraction) / 2 : progress.fraction
+                                    self.batch.update(fraction: fraction, bytes: progress.completed, phase: progress.phase.rawValue)
+                                }
+                            }
+                        }
+                        return (bytes, target)
                     }
-                    return (bytes, target)
                 }
             }
             worker = task
@@ -335,13 +410,23 @@ final class ConversionStore {
                 do {
                     let result = try await task.value
                     cleanup.record(result.report)
+                    for warning in result.report.warnings { batch.log(entry.source.path, warning) }
+                    batch.completed()
                     items[index].state = .finished(bytes: result.value, verified: job.verify)
                 } catch is CancellationError {
                     items[index].state = .waiting
                 } catch {
                     items[index].state = .failed(error.localizedDescription)
+                    batch.failure(entry.source, error)
+                    if !stopping && !replaying && context.retry.eligibleForFinalPass(error) {
+                        lastPass.insert(entry.id)
+                        batch.finalPass(entry.source)
+                    }
+                    batch.completed()
                 }
+                cleanup.finishProgress()
                 worker = nil
+                if items[index].failed || batch.done.isMultiple(of: 64) || !cleanup.warnings.isEmpty { save() }
                 update = nil
                 advance()
             }
@@ -350,16 +435,29 @@ final class ConversionStore {
         if scanning && !stopping { return }
         cleanupAction = .keep
         cleanupIDs.removeAll()
+        if !stopping && !lastPass.isEmpty && !replaying {
+            replaying = true
+            for i in items.indices where lastPass.contains(items[i].id) { items[i].state = .waiting }
+            lastPass.removeAll()
+            advance()
+            return
+        }
+        replaying = false
+        lastPass.removeAll()
         busy = false
+        retryIDs = nil
+        batch.end()
+        save()
         stopping = false
         afterStop?()
         afterStop = nil
     }
 
-    func cancel() {
+    func cancel(immediately: Bool = false) {
         guard busy else { return }
         stopping = true
-        worker?.cancel()
+        batch.requestStop()
+        if immediately { worker?.cancel() }
         stopSearch()
     }
 }

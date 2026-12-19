@@ -6,7 +6,32 @@ Die macOS-App bündelt entpackte Wii-U-Spiele mit passenden Updates und DLCs als
 
 Das Menü mit der Weltkugel wechselt zwischen Deutsch, Română und English. Die App speichert die Auswahl. **Automatisch** folgt der ersten unterstützten macOS-Sprache und verwendet sonst Englisch. Systemdialoge folgen den Systemeinstellungen. Die Ordnerkennzeichnungen `[Game]`, `[Update]` und `[DLC]` bleiben unverändert. Das separate Terminalwerkzeug verwendet weiterhin Deutsch.
 
+## Warteschlange und Fortschritt ab Version 1.19
+
+- **Liste wiederhergestellt** erscheint nach dem Neustart, wenn eine Liste gespeichert wurde. Die App speichert die drei Modi getrennt unter `~/Library/Application Support/WudCompress/Queues/`. Dort liegen lokale Auftragsdaten, Pfade, Einstellungen und Fehlermeldungen. Das Spiel selbst wird dort nicht gespeichert. **Liste leeren** entfernt die gespeicherte Liste des gewählten Modus.
+- **Fortsetzen nach einem Neustart** erfolgt über die normale Starttaste. Die App überspringt gespeicherte fertige Aufträge. Ein unterbrochener Auftrag beginnt von vorn. Die Auswahl für Originale steht nach dem Neustart immer auf **Behalten**. Prüfe bei einem abrupten Stromausfall zuerst den Zielordner, da zwischen dem Speichern der Ausgabe und der lokalen Bestätigung ein kurzer Zeitraum liegt.
+- **Pause** hält die Verarbeitung am nächsten sicheren Arbeitsschritt an. Offene Systemzugriffe können noch auslaufen. **Fortsetzen** führt im selben Durchlauf den aktuellen Auftrag weiter. **Abbrechen** während einer Pause löst diese und hält nach dem aktuellen Auftrag an.
+- **Gesamt** zählt bearbeitete Aufträge einschließlich fehlgeschlagener Versuche und berücksichtigt den Fortschritt im laufenden Auftrag. Jeder Auftrag hat das gleiche Gewicht. Die Restzeit ist eine Schätzung aus der aktiven Laufzeit. Stark unterschiedliche Spielgrößen und längere Löschvorgänge können die Schätzung verändern. Die MB/s beziehen sich auf die in der aktuellen Phase verarbeiteten Nutzdaten.
+- **Ruhezustand** bei Inaktivität wird während des Durchlaufs unterbunden. Bei manueller Pause oder am Ende gibt die App die Anforderung wieder frei. Das Display darf sich ausschalten. Manuelles Versetzen in den Ruhezustand und das Zuklappen eines MacBooks bleiben möglich.
+- **Protokoll** zeigt Uhrzeit, Pfad und Meldung. Über **Als Text exportieren …** kannst du eine lokale Kopie speichern. Prüfe enthaltene Pfade, bevor du das Protokoll weitergibst. **Fehler erneut versuchen** wiederholt nur fehlgeschlagene, ausgewählte Konvertierungsaufträge. Hinweise zur Bereinigung lösen keine erneute Löschung aus.
+
+Die gespeicherten Listen werden ab 1.19 angelegt. Eine laufende Warteschlange aus einer älteren Version kann die App nicht übernehmen.
+
+## Warteschlange nach dem aktuellen Auftrag anhalten
+
+Ab Version 1.18 beendet **Abbrechen** (Esc) den Durchlauf nach dem aktuellen Auftrag. Das gilt für WUD ↔ WUX sowie für das Erstellen und Entpacken von WUA-Archiven. Ein Spiel mit Update und DLC zählt beim Erstellen als ein Auftrag.
+
+Die Anzeige **Stopp nach diesem Auftrag** bleibt neben dem Fortschrittsbalken sichtbar. Die App führt die vorgesehenen NAS-Wiederholungen, die eingestellte Prüfung und nach erfolgreicher Prüfung auch das gewählte Verschieben oder Löschen der Originale zu Ende. Schlägt der Auftrag fehl, zeigt die App den Fehler und hält ebenfalls an. Der nächste Auftrag startet erst, wenn du den Durchlauf erneut startest. Fertige Einträge bleiben in der Liste und werden übersprungen.
+
+Eine laufende Suche kannst du weiterhin sofort stoppen. **WudCompress beenden** (⌘Q) fordert weiterhin den sofortigen Abbruch an. Lass das Fenster geöffnet, bis der aktuelle Auftrag abgeschlossen ist.
+
 ## Speichern auf einem NAS
+
+### Verbindung und Übertragungsrate ab 1.19
+
+Vor dem Auftrag und bei Netzwerkfehlern prüft die App die benötigten Freigaben. Fehlt eine Freigabe, wartet die Warteschlange und prüft nach jeweils drei Sekunden erneut. Sobald die ursprüngliche Freigabe unter demselben Pfad erreichbar ist, fährt die App automatisch fort. Falls macOS die Verbindung nicht selbst wiederherstellt, verbinde die Freigabe im Finder. **Abbrechen** während dieser Wartezeit lässt den Auftrag offen. Ein bereits laufender Systemaufruf kann erst nach seiner Rückkehr reagieren.
+
+Die App passt die Zahl gleichzeitiger Zugriffe auf kleine Dateien an die gemessene Bearbeitungszeit an. Für das Lesen beim Packen und das Schreiben beim Entpacken verwendet sie ein bis sechs Zugriffe, beim Löschen höchstens vier. WUD und WUX verwenden auf Netzlaufwerken Übertragungsblöcke zwischen 512 KiB und 4 MiB. Die Sektorgröße des Dateiformats bleibt unverändert.
 
 Ab Version 1.12 können Quelle und Ziel auf derselben SMB-Freigabe liegen, auch wenn sie das exklusive Umbenennen von macOS nicht unterstützt. Die App erkennt das beim Speichern automatisch. Das gilt für WUD und WUX sowie für das Erstellen und Entpacken von WUA-Dateien.
 
@@ -18,9 +43,19 @@ WudCompress erkennt Netzlaufwerke automatisch. Beim Einlesen kann die App bis zu
 
 Beim Packen liest die App kleine Quelldateien auf Netzlaufwerken voraus. Bis zu vier unabhängige Blöcke werden gleichzeitig komprimiert und in der ursprünglichen Reihenfolge geschrieben. Die App bündelt die Schreibzugriffe und prüft das Archiv weiterhin byteweise gegen die erneut gelesenen Originale.
 
-Beim Entpacken erhält jeder Titelordner schon beim Anlegen seinen endgültigen Namen. Auf Netzlaufwerken kann die App bis zu vier kleine Dateien gleichzeitig schreiben, zurücklesen und prüfen. Große Dateien verarbeitet sie abschnittsweise. Vor dem Abschließen oder Aufräumen wartet sie auf alle Schreibvorgänge.
+Beim Entpacken erhält jeder Titelordner schon beim Anlegen seinen endgültigen Namen. Auf Netzlaufwerken kann die App bis zu sechs kleine Dateien gleichzeitig schreiben, zurücklesen und prüfen. Große Dateien verarbeitet sie abschnittsweise. Vor dem Abschließen oder Aufräumen wartet sie auf alle Schreibvorgänge.
 
 Für WUD und WUX fasst die App benachbarte Sektoren für größere Übertragungen zusammen. Dateiformat und Duplikatprüfung bleiben gleich.
+
+### Automatische Wiederholung ab 1.17
+
+Bei einem vorübergehenden Verbindungs- oder Ein-/Ausgabefehler auf einem Netzlaufwerk versucht die App den aktuellen Auftrag bis zu dreimal erneut. Vor den Versuchen wartet sie 5, 15 und 30 Sekunden. Die Anzeige zählt die verbleibende Zeit herunter. Die Regel gilt beim Erstellen und Entpacken von WUA-Archiven sowie für die Konvertierung zwischen WUD und WUX in der App.
+
+Jeder Versuch öffnet die Dateien neu und beginnt den betroffenen Auftrag von vorn. Die eingestellte Prüfung bleibt aktiv. Die App prüft vor der Wiederholung, ob dieselben Netzlaufwerke noch eingebunden sind. Sie verbindet getrennte Laufwerke nicht selbst. Bleibt der Fehler bestehen, markiert sie den Auftrag als fehlgeschlagen. Die Warteschlange läuft weiter, sofern kein Stopp angefordert wurde.
+
+Bei fortbestehenden vorübergehenden NAS-Fehlern folgt nach den regulären Wiederholungen noch ein einzelner Versuch am Ende der Warteschlange. Dieser zusätzliche Versuch behält die Originale auch bei Erfolg. Ein angeforderter Stopp hat Vorrang.
+
+Bei fehlenden Rechten, Platzmangel, ungültigen Daten oder einem bereits belegten Zielnamen greift die Wiederholung nicht. Das abschließende Umbenennen kann trotz einer Verbindungsstörung schon erfolgreich gewesen sein. Daher wiederholt die App diesen Schritt und das Entfernen der Originale nie automatisch. Wenn die Freigabe während der Bereinigung unerreichbar ist, kann dort ein temporärer Eintrag mit der Endung `.part` zurückbleiben.
 
 ## Originale nach der Prüfung
 
@@ -28,13 +63,17 @@ Ab Version 1.11 gibt es über der Starttaste drei Möglichkeiten. Die Auswahl gi
 
 - **Behalten** ist die Voreinstellung. Alle Originale bleiben erhalten.
 - **In den Papierkorb** verschiebt die Originale in den macOS-Papierkorb. Ist dieser nicht verfügbar, bleibt die Quelle erhalten.
-- **Endgültig löschen** entfernt die Originale direkt **ohne Papierkorb**. Vor dem Start zeigt die App die Pfade in einer Liste. Bestätige sie einmal für den Durchlauf oder brich den Start ab. Das Löschen lässt sich nicht rückgängig machen.
+- **Endgültig löschen** entfernt die Originale direkt **ohne Papierkorb**. Vor dem Start zeigt die App die Pfade in einer Liste. Wenn du im Bestätigungsfenster **Abbrechen** wählst, bleibt ab Version 1.20 **Endgültig löschen** ausgewählt. Der Durchlauf startet erst nach deiner Bestätigung. Beim nächsten Startversuch zeigt die App die aktuell ausgewählten Pfade erneut an. Nach dem bestätigten Start wird die Auswahl für den nächsten Durchlauf auf **Behalten** zurückgesetzt. Das Löschen lässt sich nicht rückgängig machen.
 
 Die App entfernt eine Quelle erst, wenn die zugehörige Ausgabe erfolgreich geprüft und am Ziel gespeichert wurde.
 
 - **WUD ↔ WUX** erfordert die Option **Ergebnis überprüfen**. Nur die beim Start ausgewählten Dateien sind betroffen. Während der Verarbeitung hinzugefügte Dateien bleiben erhalten.
 - **WUA erstellen** berücksichtigt ausschließlich die tatsächlich archivierten Titelordner von Spiel, Update und DLC. Der gemeinsame Sammelordner und übersprungene Versionen bleiben erhalten. Unverpackte Zusatzdateien im Titelordner schützen die gesamte Gruppe. Reguläre Finder-Dateien namens `.DS_Store` können zusammen mit ihrem Ordner entfernt werden.
 - **WUA entpacken** betrifft das ursprüngliche WUA-Archiv. Die extrahierten Ordner bleiben am Ziel.
+
+Ab Version 1.16 zeigen **Originale prüfen** und **Originale löschen** jeweils einen eigenen Fortschrittsbalken mit Prozentwert und Anzahl der Einträge. Die Anzeige zählt alle Dateien und Ordner des aktuellen Auftrags, einschließlich Update und DLC. Beim Verschieben in den Papierkorb zählt die App die ausgewählten Originaldateien oder Titelordner.
+
+Auf Netzlaufwerken kann die App bis zu vier Dateien im selben Ordner gleichzeitig prüfen und endgültig löschen. Die Spiele werden weiterhin nacheinander verarbeitet. **Abbrechen** lässt die Bereinigung des aktuellen Auftrags vollständig durchlaufen. Das geprüfte Ergebnis bleibt erhalten.
 
 Bei fehlgeschlagener Konvertierung, fehlender Prüfung oder während der Konvertierung geänderten Quelldaten bleiben die betroffenen Quellen erhalten. Ein Abbruch macht bereits abgeschlossene Löschungen nicht rückgängig. Bei einem Fehler während des Löschens können einzelne Dateien eines Ordners bereits entfernt sein. **Hinweise** zeigt die betroffenen Pfade und Fehler an.
 
@@ -70,7 +109,7 @@ Die interne Struktur folgt [Cemus Title Manager](https://github.com/cemu-project
 1. Eine oder mehrere WUA-Dateien ins Fenster ziehen. Für ganze Ordner zuerst **WUA entpacken** wählen. Die App findet auch WUA-Dateien in Unterordnern. Alternativ mit **⌘O** auswählen.
 2. In der Liste Spielicon und enthaltene Versionen prüfen. Standardmäßig erhält jedes Archiv einen eigenen Ordner neben der WUA-Datei. **Ändern…** wählt einen gemeinsamen Zielordner. Dabei bleibt die Ordnerstruktur ab dem hinzugefügten Quellordner erhalten. Belegte Namen erhalten eine Nummer.
 3. **WUA entpacken** anklicken. Die App prüft die SHA-256-Prüfsumme des Archivs, entpackt alle Einträge in einen temporären Ordner und vergleicht die geschriebenen Daten byteweise mit dem entpackten Inhalt. Erst nach Erfolg wird der Ordner unter dem endgültigen Namen sichtbar. **Im Finder zeigen** öffnet die Ergebnisse. Die WUA-Datei bleibt standardmäßig erhalten.
-4. Bei einem Fehler zeigt **Fehler** den Grund an. Die Warteschlange fährt mit der nächsten WUA fort. **Abbrechen** verwirft den aktuellen temporären Ordner. Bereits abgeschlossene Ausgaben bleiben erhalten.
+4. Bei einem Fehler zeigt **Fehler** den Grund an. Ohne Stopp fährt die Warteschlange mit der nächsten WUA fort. **Abbrechen** lässt das laufende Archiv fertig entpacken. Bereits abgeschlossene Ausgaben bleiben erhalten.
 
 Im Ausgabeordner benennt die App die Titelordner automatisch nach dem Muster `Spielname [Game] [0005000010144000]`, `Spielname [Update] [0005000e10144000]` und `Spielname [DLC] [0005000c10144000]`. Alle drei verwenden den Namen des zugehörigen Grundspiels, bevorzugt den englischen Langtitel aus `meta/meta.xml`. Fehlt der Name, prüft die App andere Namensfelder, die zugehörigen Zusatzinhalte und zuletzt den WUA-Dateinamen. Zeilenumbrüche und Sonderzeichen werden bereinigt. Die Titel-ID stammt jeweils aus dem Archivpfad. Bei mehreren Versionen derselben ID steht vor dem Typ zusätzlich die Version.
 
@@ -103,9 +142,9 @@ Ohne Zielauswahl bleibt jede Ausgabe neben ihrer Quelle. Mit **Ändern…** wäh
 1. Kontrolliere die angezeigten Zielpfade und die Auswahl unter **Aus Ordnern**.
 2. Auf **Dateien konvertieren** klicken oder die Eingabetaste drücken. Bei einer einzelnen Datei heißt die Taste **Komprimieren** oder **Dekomprimieren**. Die App arbeitet die Liste von oben nach unten ab und schließt die optionale Prüfung vor der nächsten Konvertierung ab.
 3. Weitere Dateien und Ordner lassen sich auch während der Verarbeitung hineinziehen. Doppelte Pfade werden innerhalb der Liste ignoriert. Fehler erscheinen in der betreffenden Zeile und halten die übrigen Dateien nicht auf.
-4. **Abbrechen** stoppt die aktuelle Konvertierung und die Warteschlange. Beim nächsten Start beginnt die unterbrochene Datei von vorn. Bereits fertige Dateien bleiben erhalten und werden übersprungen. **Liste leeren** entfernt nur die Einträge aus der Ansicht.
+4. **Abbrechen** hält die Warteschlange nach der laufenden Datei an. Bereits fertige Dateien bleiben erhalten und werden übersprungen. **Liste leeren** entfernt die Einträge und deren lokale Warteschlangendaten. Die konvertierten Dateien bleiben erhalten.
 
-Die Prüfung ist anfangs eingeschaltet. Sie liest das Ergebnis erneut und vergleicht den entpackten Inhalt byteweise mit der Eingabe. Das prüft die Konvertierung. Schäden, die bereits in den Quelldaten vorliegen, lassen sich dadurch nicht zuverlässig erkennen. Bei einem regulären Abbruch oder Fehler wird die temporäre Datei entfernt. Das Original bleibt erhalten.
+Die Prüfung ist anfangs eingeschaltet. Sie liest das Ergebnis erneut und vergleicht den entpackten Inhalt byteweise mit der Eingabe. Das prüft die Konvertierung. Schäden, die bereits in den Quelldaten vorliegen, lassen sich dadurch nicht zuverlässig erkennen. Bei einem Fehler vor dem Speichern versucht die App, die temporäre Datei zu entfernen. Das Original bleibt erhalten.
 
 Beim Entpacken muss Platz für das vollständige Abbild vorhanden sein. Das WUX-Format speichert gleiche Sektoren nur einmal. Sind alle Sektoren verschieden, kann die WUX-Datei durch die zusätzliche Tabelle etwas größer als die WUD-Datei werden.
 
